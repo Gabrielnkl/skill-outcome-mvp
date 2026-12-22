@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skill-outcome-mvp"
+version = "0.1.0"
+description = "Standalone MVP of end-of-turn outcome telemetry for agent skills"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Gabriel" }]
+dependencies = []
+
+[project.scripts]
+skill-outcome = "skill_outcome.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
