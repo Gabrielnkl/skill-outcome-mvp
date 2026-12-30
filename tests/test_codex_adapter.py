@@ -104,6 +104,10 @@ class FixtureExtractionTests(unittest.TestCase):
         error = turn.tool_errors[0]
         self.assertEqual(error.tool, "mcp__probe__probe_echo")
         self.assertEqual(error.message, "intentional probe failure")
+        self.assertEqual(len(turn.successful_actions), 1)
+        action = turn.successful_actions[0]
+        self.assertEqual(action.tool, "mcp__probe__probe_echo")
+        self.assertIn("echo: hello", action.summary)
 
     def test_plain_skill_read_detected_but_failed_wrong_path_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

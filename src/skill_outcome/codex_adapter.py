@@ -314,6 +314,21 @@ def _mcp_error_message(item: dict[str, Any]) -> str:
     return str(item.get("status") or "MCP tool failed")[:_MAX_MESSAGE]
 
 
+def _mcp_success_message(item: dict[str, Any]) -> str:
+    result = item.get("result")
+    if isinstance(result, dict):
+        content = result.get("content")
+        if isinstance(content, list):
+            texts = [
+                str(block.get("text"))
+                for block in content
+                if isinstance(block, dict) and block.get("text")
+            ]
+            if texts:
+                return " ".join(texts)[:_MAX_MESSAGE]
+    return "completed successfully"
+
+
 def _patch_target_paths(call_input: str, cwd: str) -> list[str]:
     paths: list[str] = []
     for match in _PATCH_FILE_RE.finditer(call_input):
@@ -473,6 +488,17 @@ def extract_turn(
                             ToolError(
                                 f"mcp__{server}__{tool}", _mcp_error_message(item)
                             )
+                        )
+                    elif item.get("status") == "completed" or (
+                        isinstance(result, dict) and result.get("isError") is False
+                    ):
+                        server = item.get("server") or "mcp"
+                        tool = item.get("tool") or "unknown"
+                        tool_name = f"mcp__{server}__{tool}"
+                        add_successful_action(
+                            tool_name,
+                            f"{tool_name} completed successfully: "
+                            f"{_mcp_success_message(item)}",
                         )
                 elif item_type == "FileChange":
                     status = item.get("status")
