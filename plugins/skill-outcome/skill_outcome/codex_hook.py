@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -30,10 +30,14 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from .codex_adapter import CodexTurn, extract_turn, load_skills_for_turn
-from .models import SkillOutcome, TurnOutcomeResult
-from .outcome import OutcomeConfig, finalize_turn
+from .models import JudgeVerdict, SkillOutcome, TurnOutcomeResult
+from .outcome import JudgeParseError, OutcomeConfig, finalize_turn, parse_judge_verdict
 from .sidecar import SkillSidecarStore
-from .verify import TurnVerifyBudget, _kill_process_group
+from .verify import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    TurnVerifyBudget,
+    run_bounded_subprocess,
+)
 
 INTERNAL_ENV = "SKILL_OUTCOME_INTERNAL"
 WORKER_ENV = "SKILL_OUTCOME_WORKER"
@@ -129,45 +133,53 @@ def load_workspace_config(cwd: str | Path, *, env: dict[str, str] | None = None)
 def make_codex_judge(
     plugin_data: Path,
     config: WorkspaceConfig,
-) -> Callable[[str], str]:
-    """Build an evaluator that asks ``codex exec`` (run in a clean temp dir)."""
+) -> Callable[[str], JudgeVerdict]:
+    """Build an evaluator that asks ``codex exec`` (run in a clean temp dir).
 
-    def evaluate(prompt: str) -> str:
+    stdout/stderr are bounded like verifier subprocesses. Truncation is noted in
+    the verdict reason (or error note), and timeouts kill the whole process group.
+    """
+
+    def evaluate(prompt: str) -> JudgeVerdict:
         judge_root = Path(plugin_data) / "judge"
         judge_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="run-", dir=judge_root) as tmp:
             env = os.environ.copy()
             env[INTERNAL_ENV] = "1"
             env.pop(WORKER_ENV, None)
-            proc = subprocess.Popen(
+            result = run_bounded_subprocess(
                 list(config.judge_command),
                 cwd=tmp,
                 env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
+                timeout=config.judge_timeout_seconds,
+                stdin_data=prompt,
+                max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
             )
+            note = result.truncation_note
+            if result.timed_out:
+                message = f"judge timed out after {config.judge_timeout_seconds:.1f}s"
+                if note:
+                    message += f" {note}"
+                raise RuntimeError(message)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip().replace(
+                    "\n", " "
+                )
+                message = f"judge exited {result.returncode}" + (
+                    f": {detail[:300]}" if detail else ""
+                )
+                if note:
+                    message += f" {note}"
+                raise RuntimeError(message)
             try:
-                stdout, stderr = proc.communicate(
-                    prompt, timeout=config.judge_timeout_seconds
-                )
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
-                try:
-                    proc.communicate(timeout=1.0)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-                raise RuntimeError(
-                    f"judge timed out after {config.judge_timeout_seconds:.1f}s"
-                )
-            if proc.returncode != 0:
-                detail = (stderr or stdout or "").strip().replace("\n", " ")
-                raise RuntimeError(
-                    f"judge exited {proc.returncode}" + (f": {detail[:300]}" if detail else "")
-                )
-            return stdout
+                verdict = parse_judge_verdict(result.stdout)
+            except JudgeParseError as exc:
+                if note:
+                    raise JudgeParseError(f"{exc} {note}") from exc
+                raise
+            if note:
+                verdict = replace(verdict, reason=f"{verdict.reason} {note}".strip())
+            return verdict
 
     return evaluate
 

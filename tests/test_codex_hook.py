@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from skill_outcome.codex_hook import (
+    WorkspaceConfig,
     _claim_is_stale,
     _claim_turn,
     _finalize_claim,
@@ -23,9 +24,11 @@ from skill_outcome.codex_hook import (
     handle_stop,
     load_workspace_config,
     main,
+    make_codex_judge,
     pending_path,
     process_payload,
 )
+from skill_outcome.outcome import JudgeParseError
 from skill_outcome.sidecar import SkillSidecarStore
 
 
@@ -370,6 +373,182 @@ class MechanicalVerifierHookTests(unittest.TestCase):
         self.assertEqual(report["outcomes"][0]["outcome"], "neutral")
         self.assertEqual(report["outcomes"][0]["reason"], "judge ok")
         self.assertTrue(report["judge"])
+
+
+class JudgeSubprocessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.plugin_data = Path(self.tmp.name) / "plugin-data"
+
+    def judge(self, code: str, *, timeout: float = 10.0):
+        config = WorkspaceConfig(
+            judge_enabled=True,
+            judge_command=(sys.executable, "-c", code),
+            judge_timeout_seconds=timeout,
+        )
+        return make_codex_judge(self.plugin_data, config)
+
+    def test_valid_verdict_is_parsed_from_stdin(self) -> None:
+        code = (
+            "import json, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "assert 'judge prompt' in prompt, prompt\n"
+            "print(json.dumps({'task_succeeded': False, 'confidence': 0.9, "
+            "'failure_points': [{'skill': 'plain', 'evidence': [1]}], "
+            "'reason': 'command failed'}))\n"
+        )
+        verdict = self.judge(code)("judge prompt")
+        self.assertFalse(verdict.task_succeeded)
+        self.assertEqual(verdict.confidence, 0.9)
+        self.assertEqual(verdict.failure_points[0].skill, "plain")
+        self.assertEqual(verdict.failure_points[0].evidence, (1,))
+        self.assertEqual(verdict.reason, "command failed")
+
+    def test_low_confidence_success_records_nothing_end_to_end(self) -> None:
+        workspace = Path(self.tmp.name) / "workspace"
+        workspace.mkdir()
+        skill_dir = write_skill(workspace, "plain")
+        config_dir = workspace / ".skill-outcome"
+        config_dir.mkdir()
+        judge_code = (
+            "import json\n"
+            "print(json.dumps({'task_succeeded': True, 'confidence': 0.4, "
+            "'failure_points': [], 'reason': 'not sure'}))\n"
+        )
+        (config_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "confidence_threshold": 0.7,
+                    "judge": {
+                        "enabled": True,
+                        "command": [sys.executable, "-c", judge_code],
+                        "timeout_seconds": 10,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        transcript = workspace / "t.jsonl"
+        write_transcript(
+            transcript,
+            "turn-1",
+            skill_name="plain",
+            skill_path=str(skill_dir / "SKILL.md"),
+        )
+        report = process_payload(
+            {
+                "session_id": "s",
+                "turn_id": "turn-1",
+                "transcript_path": str(transcript),
+                "cwd": str(workspace),
+                "hook_event_name": "Stop",
+            },
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(report["outcomes"], [])
+        self.assertTrue(report["judge"])
+        self.assertTrue(
+            any("confidence" in note and "not recorded" in note for note in report["notes"])
+        )
+        store = SkillSidecarStore(workspace / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(store.get("plain").use_count, 1)
+        self.assertEqual(store.get("plain").recent_outcomes, [])
+
+    def test_oversized_stdout_keeps_json_and_marks_truncation(self) -> None:
+        code = (
+            "import json, sys\n"
+            "print(json.dumps({'task_succeeded': True, 'confidence': 0.9, "
+            "'failure_points': [], 'reason': 'judge ok'}))\n"
+            "sys.stdout.write('x' * 200000)\n"
+        )
+        verdict = self.judge(code)("prompt")
+        self.assertTrue(verdict.task_succeeded)
+        self.assertEqual(verdict.reason, "judge ok [stdout truncated at 65536 bytes]")
+        self.assertLess(len(verdict.reason), 200)
+
+    def test_oversized_stderr_marks_truncation_and_keeps_verdict(self) -> None:
+        code = (
+            "import json, sys\n"
+            "sys.stderr.write('e' * 200000)\n"
+            "print(json.dumps({'task_succeeded': True, 'confidence': 0.9, "
+            "'failure_points': [], 'reason': 'judge ok'}))\n"
+        )
+        verdict = self.judge(code)("prompt")
+        self.assertTrue(verdict.task_succeeded)
+        self.assertEqual(verdict.reason, "judge ok [stderr truncated at 65536 bytes]")
+
+    def test_oversized_stdout_that_cuts_json_is_malformed(self) -> None:
+        code = (
+            "import sys\n"
+            "sys.stdout.write('x' * 200000)\n"
+            "print('{\"task_succeeded\": true, \"confidence\": 0.9}')\n"
+        )
+        with self.assertRaises(JudgeParseError) as ctx:
+            self.judge(code)("prompt")
+        self.assertIn("no JSON object", str(ctx.exception))
+        self.assertIn("stdout truncated at 65536 bytes", str(ctx.exception))
+
+    def test_malformed_output_raises_and_records_nothing(self) -> None:
+        with self.assertRaises(JudgeParseError):
+            self.judge("print('not json')")("prompt")
+
+        workspace = Path(self.tmp.name) / "malformed"
+        workspace.mkdir()
+        skill_dir = write_skill(workspace, "plain")
+        config_dir = workspace / ".skill-outcome"
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "judge": {
+                        "enabled": True,
+                        "command": [sys.executable, "-c", "print('not json')"],
+                        "timeout_seconds": 10,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        transcript = workspace / "t.jsonl"
+        write_transcript(
+            transcript,
+            "turn-1",
+            skill_name="plain",
+            skill_path=str(skill_dir / "SKILL.md"),
+        )
+        report = process_payload(
+            {
+                "session_id": "s",
+                "turn_id": "turn-1",
+                "transcript_path": str(transcript),
+                "cwd": str(workspace),
+                "hook_event_name": "Stop",
+            },
+            plugin_data=self.plugin_data,
+        )
+        self.assertEqual(report["outcomes"], [])
+        self.assertTrue(any("outcome evaluation failed" in n for n in report["notes"]))
+        store = SkillSidecarStore(workspace / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(store.get("plain").use_count, 1)
+        self.assertEqual(store.get("plain").recent_outcomes, [])
+
+    def test_timeout_kills_judge_process_group_children(self) -> None:
+        marker = Path(self.tmp.name) / "late-marker"
+        child = (
+            f"import time; time.sleep(0.8); "
+            f"open({str(marker)!r}, 'w').write('late')"
+        )
+        parent = (
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            "time.sleep(5)\n"
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            self.judge(parent, timeout=0.3)("prompt")
+        self.assertIn("judge timed out after 0.3s", str(ctx.exception))
+        time.sleep(1.0)
+        self.assertFalse(marker.exists(), "background child survived judge timeout")
 
 
 class WorkspaceConfigTests(unittest.TestCase):

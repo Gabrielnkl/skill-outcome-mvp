@@ -193,7 +193,9 @@ def build_judge_prompt(
     task_summary: str,
     used_skills: list[str] | tuple[str, ...],
     catalog: EvidenceCatalog,
+    confidence_threshold: float = 0.7,
 ) -> str:
+    threshold = f"{confidence_threshold:.2f}"
     return (
         "Did the work hold up, not merely did the loop end?\n"
         "Answer with one JSON object and nothing else:\n"
@@ -201,6 +203,17 @@ def build_judge_prompt(
         '[{"skill": "<name>", "evidence": [<catalog id>, ...]}], "reason": "..."}\n'
         "Only blame a skill listed as used; cite evidence IDs from the catalog. "
         "Do not cite PASS results or another skill's verifier FAIL.\n\n"
+        "Recording rules:\n"
+        f"- Mechanical verifier PASS/FAIL results are always recorded; a "
+        "mechanical FAIL forecloses judge blame.\n"
+        "- For an unverified skill, a judge success records a NEUTRAL sample "
+        f"(never PASS) only when task_succeeded is true and confidence >= {threshold}. "
+        "A lower-confidence success records nothing.\n"
+        "- For an unverified skill, a judge failure records FAIL only through a "
+        "valid failure_points citation when confidence >= "
+        f"{threshold}. Missing, rejected, or low-confidence citations record nothing "
+        "for that skill.\n"
+        "- Malformed or non-JSON output records nothing for unverified skills.\n\n"
         f"Used skills: {', '.join(used_skills) or '(none)'}\n"
         f"Task summary:\n{task_summary}\n\n"
         f"Evidence catalog:\n{catalog.render()}\n"
@@ -249,7 +262,7 @@ def validate_citation(
             skill,
             False,
             None,
-            f"{base_reason} [low confidence {confidence:.2f} < {threshold:.2f}; recorded neutral]",
+            f"{base_reason} [low confidence {confidence:.2f} < {threshold:.2f}; not recorded]",
         )
 
     items: list[EvidenceItem] = []
@@ -308,7 +321,7 @@ def validate_citation(
         skill,
         False,
         None,
-        f"{base_reason} [low confidence {confidence:.2f} < {threshold:.2f}; recorded neutral]",
+        f"{base_reason} [low confidence {confidence:.2f} < {threshold:.2f}; not recorded]",
     )
 
 
@@ -396,6 +409,7 @@ def finalize_turn(
             task_summary=task_summary,
             used_skills=unique_skills,
             catalog=catalog,
+            confidence_threshold=cfg.confidence_threshold,
         )
         try:
             verdict = _invoke_evaluator(evaluator, prompt)
@@ -413,33 +427,34 @@ def finalize_turn(
     record_unverified_neutral = False
 
     if judge_ran and verdict is not None:
-        record_unverified_neutral = True
         if verdict.task_succeeded:
-            for skill in unique_skills:
-                if skill in final:
-                    continue
-                final[skill] = SkillOutcome(
-                    skill,
-                    None,
-                    verdict.reason or "confident success; unverified skill records neutral",
-                    "neutral",
+            if verdict.confidence >= cfg.confidence_threshold:
+                record_unverified_neutral = True
+                for skill in unique_skills:
+                    if skill in final:
+                        continue
+                    final[skill] = SkillOutcome(
+                        skill,
+                        None,
+                        verdict.reason
+                        or "confident success; unverified skill records neutral",
+                        "neutral",
+                    )
+            else:
+                result.notes.append(
+                    "judge success confidence "
+                    f"{verdict.confidence:.2f} < {cfg.confidence_threshold:.2f}; "
+                    "unverified skills not recorded"
                 )
         elif mechanical_fails:
-            # Mechanical FAIL is foreclosed; ignore the judge's extra blame.
+            # Mechanical FAIL is foreclosed; ignore the judge's extra blame and
+            # do not manufacture neutral samples for other unverified skills.
             if verdict.failure_points:
                 result.notes.append(
                     "mechanical FAIL present; ignored judge failure_points"
                 )
-            for skill in unique_skills:
-                if skill in final:
-                    continue
-                final[skill] = SkillOutcome(
-                    skill,
-                    None,
-                    verdict.reason or "turn failed; unverified skill records neutral",
-                    "neutral",
-                )
         else:
+            handled: set[str] = set()
             for citation in verdict.failure_points:
                 decision = validate_citation(
                     citation,
@@ -449,44 +464,25 @@ def finalize_turn(
                     threshold=cfg.confidence_threshold,
                     judge_reason=verdict.reason,
                 )
-                if decision.rejected or decision.skill not in unique_skills:
+                if decision.skill in unique_skills:
+                    handled.add(decision.skill)
+                if not decision.accepted or decision.outcome is not False:
                     result.notes.append(
                         f"citation for {decision.skill!r} not applied: {decision.reason}"
                     )
-                    if decision.skill in unique_skills and decision.skill not in final:
-                        final[decision.skill] = SkillOutcome(
-                            decision.skill,
-                            None,
-                            decision.reason,
-                            "neutral",
-                        )
                     continue
-                if decision.accepted and decision.outcome is False:
-                    # Eval blame beats a narrow verifier PASS (never double-record).
-                    final[decision.skill] = SkillOutcome(
-                        decision.skill,
-                        False,
-                        decision.reason,
-                        "judge",
-                    )
-                elif decision.skill not in final:
-                    # Low-confidence / rejected blame becomes a neutral sample for
-                    # unverified skills, preserving the judge's reason. A mechanical
-                    # PASS is never downgraded by blame that did not land.
-                    final[decision.skill] = SkillOutcome(
-                        decision.skill,
-                        None,
-                        decision.reason,
-                        "neutral",
-                    )
+                # Eval blame beats a narrow verifier PASS (never double-record).
+                final[decision.skill] = SkillOutcome(
+                    decision.skill,
+                    False,
+                    decision.reason,
+                    "judge",
+                )
             for skill in unique_skills:
-                if skill in final:
+                if skill in final or skill in handled:
                     continue
-                final[skill] = SkillOutcome(
-                    skill,
-                    None,
-                    verdict.reason or "turn failed; unverified skill records neutral",
-                    "neutral",
+                result.notes.append(
+                    f"unverified skill {skill!r} not recorded: no valid failure citation"
                 )
 
     recorded: list[SkillOutcome] = []
@@ -495,7 +491,7 @@ def finalize_turn(
         if outcome is None:
             continue
         if outcome.outcome is None and not record_unverified_neutral:
-            # No judge ran: do not manufacture neutral samples.
+            # Only a confident judge success may manufacture neutral samples.
             continue
         store.record_outcome(skill, outcome.outcome, outcome.reason, now=now)
         recorded.append(outcome)

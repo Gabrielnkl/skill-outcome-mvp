@@ -150,21 +150,41 @@ def _pump_stream(stream, limit: int, sink: dict) -> None:
         sink["truncated"] = truncated
 
 
-def _run_shell(
-    command: str,
+def _feed_stdin(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _run_process(
+    argv: str | list[str],
     *,
+    shell: bool,
     cwd: str | None,
-    env: dict[str, str],
+    env: dict[str, str] | None,
     timeout: float,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    stdin_data: str | bytes | None = None,
 ) -> _ShellResult:
     limit = max(1, int(max_output_bytes))
+    if stdin_data is None:
+        stdin_payload: bytes | None = None
+    elif isinstance(stdin_data, bytes):
+        stdin_payload = stdin_data
+    else:
+        stdin_payload = stdin_data.encode("utf-8")
     proc = subprocess.Popen(
-        command,
-        shell=True,
+        argv,
+        shell=shell,
         cwd=cwd or None,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -182,6 +202,13 @@ def _run_shell(
     for reader in readers:
         reader.start()
 
+    writer: threading.Thread | None = None
+    if stdin_payload is not None and proc.stdin is not None:
+        writer = threading.Thread(
+            target=_feed_stdin, args=(proc.stdin, stdin_payload), daemon=True
+        )
+        writer.start()
+
     timed_out = False
     try:
         proc.wait(timeout=timeout)
@@ -193,9 +220,11 @@ def _run_shell(
         except (subprocess.TimeoutExpired, OSError):
             pass
     finally:
+        if writer is not None:
+            writer.join(timeout=1.0)
         for reader in readers:
             reader.join(timeout=1.0)
-        for stream in (proc.stdout, proc.stderr):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if stream is not None:
                     stream.close()
@@ -212,6 +241,45 @@ def _run_shell(
         stdout_truncated=bool(stdout_sink.get("truncated")),
         stderr_truncated=bool(stderr_sink.get("truncated")),
         max_output_bytes=limit,
+    )
+
+
+def run_bounded_subprocess(
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float,
+    stdin_data: str | bytes | None = None,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> _ShellResult:
+    """Run an argv subprocess with bounded stdout/stderr and group cleanup."""
+    return _run_process(
+        list(argv),
+        shell=False,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        max_output_bytes=max_output_bytes,
+        stdin_data=stdin_data,
+    )
+
+
+def _run_shell(
+    command: str,
+    *,
+    cwd: str | None,
+    env: dict[str, str],
+    timeout: float,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> _ShellResult:
+    return _run_process(
+        command,
+        shell=True,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        max_output_bytes=max_output_bytes,
     )
 
 

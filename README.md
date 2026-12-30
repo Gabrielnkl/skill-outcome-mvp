@@ -104,7 +104,9 @@ defaults):
 environment enables it without editing the file. The judge command receives the
 judge prompt on stdin and must print the judge JSON on stdout. It runs in a clean
 temporary directory with `SKILL_OUTCOME_INTERNAL=1` set; the default command uses
-`codex exec` in read-only sandbox mode.
+`codex exec` in read-only sandbox mode. Judge stdout and stderr are each capped
+at 64 KiB like verifier subprocesses; truncation is annotated on the verdict
+reason (or parse error), and timeouts kill the judge process group.
 
 Plugin runtime files live under `${PLUGIN_DATA}` (normally
 `~/.codex/plugins/data/skill-outcome-skill-outcome/`): `pending/`, `processed/`
@@ -135,12 +137,16 @@ live in `tests/fixtures/codex/`.
 ## Attribution rules
 
 - Mechanical verifier **PASS** → records `True` (even on clean no-eval turns).
-- Mechanical verifier **FAIL** → records `False` and is foreclosed: no judge can overturn it, and judge `failure_points` are ignored when a mechanical FAIL is present.
-- Unverified skill on a confident judge success → records **NEUTRAL** (`None`), a real window sample that can slide failures out but never claims a pass.
+- Mechanical verifier **FAIL** → records `False` and is foreclosed: no judge can overturn it, judge `failure_points` are ignored, and other unverified skills are not given neutral samples from that failed turn.
+- Judge success (`task_succeeded: true`) for an unverified skill:
+  - `confidence >= confidence_threshold` → records **NEUTRAL** (`None`), a real window sample that can slide failures out but never claims a pass.
+  - `confidence < confidence_threshold` → records **nothing** (no neutral manufactured from a low-confidence success).
+- Judge failure (`task_succeeded: false`) records **FAIL** for an unverified skill only through a valid failure citation, and only when `confidence >= confidence_threshold` (except a citation to the exact skill's verifier **FAIL**, which is hard `False` regardless of confidence). Missing, rejected, or low-confidence citations record **nothing** for that skill; the judge's reason is preserved in notes.
 - Judge `failure_points` are citations: `{"skill": "<name>", "evidence": [<catalog ids>]}`.
   - Citation to the exact skill's verifier **FAIL** → hard `False` regardless of confidence.
-  - Citation to tool-error / file-mutation evidence, or a legacy bare name → confidence-gated.
-  - Fabricated IDs, cited **PASS** results, and another skill's **FAIL** → rejected → **NEUTRAL** with the judge's reason preserved.
+  - Citation to tool-error / file-mutation evidence, or a legacy bare name → confidence-gated (`>= threshold` records `False`; below records nothing).
+  - Fabricated IDs, cited **PASS** results, and another skill's **FAIL** → rejected; record nothing for that skill and retain the rejection reason in notes.
+- Malformed or non-JSON judge output (including JSON lost to stdout truncation) → judge evaluation fails, records nothing for unverified skills, and does not break the turn; mechanical verifier outcomes are still recorded.
 - Judge only runs when a verifier failed, an unverified skill ran, or `OutcomeConfig(run="always")`.
 - A skill is recorded at most once per turn; valid eval blame can override a narrow verifier PASS.
 

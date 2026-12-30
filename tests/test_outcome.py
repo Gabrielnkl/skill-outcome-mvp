@@ -239,6 +239,26 @@ class FinalizeTurnTests(unittest.TestCase):
         self.assertEqual(self.store.get("a").recent_outcomes, [None])
         self.assertEqual(self.store.get("a").recent_outcome_reasons, ["work held up"])
 
+    def test_low_confidence_success_records_nothing(self) -> None:
+        result = finalize_turn(
+            self.store,
+            self.skills,
+            ["a"],
+            verifier_results=[],
+            evaluator=lambda _p: {
+                "task_succeeded": True,
+                "confidence": 0.4,
+                "failure_points": [],
+                "reason": "maybe okay",
+            },
+        )
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
+        self.assertIsNotNone(result.judge_verdict)
+        self.assertTrue(
+            any("confidence" in note and "not recorded" in note for note in result.notes)
+        )
+
     def test_unverified_without_evaluator_records_nothing(self) -> None:
         result = finalize_turn(self.store, self.skills, ["a"], verifier_results=[])
         self.assertEqual(result.outcomes, ())
@@ -275,10 +295,10 @@ class FinalizeTurnTests(unittest.TestCase):
             },
         )
         outcomes = {o.skill: o for o in result.outcomes}
+        self.assertEqual(set(outcomes), {"a"})
         self.assertIs(outcomes["a"].outcome, False)
         self.assertEqual(outcomes["a"].source, "mechanical")
-        self.assertIsNone(outcomes["b"].outcome)
-        self.assertEqual(outcomes["b"].source, "neutral")
+        self.assertIsNone(self.store.get("b"))
         self.assertTrue(any("ignored judge failure_points" in n for n in result.notes))
 
     def test_eval_blame_beats_narrow_verifier_pass_without_double_record(self) -> None:
@@ -301,7 +321,7 @@ class FinalizeTurnTests(unittest.TestCase):
         self.assertEqual(result.outcomes[0].source, "judge")
         self.assertEqual(self.store.get("a").recent_outcomes, [False])
 
-    def test_fabricated_citation_becomes_neutral_preserving_reason(self) -> None:
+    def test_fabricated_citation_records_nothing_and_preserves_reason(self) -> None:
         result = finalize_turn(
             self.store,
             self.skills,
@@ -315,12 +335,16 @@ class FinalizeTurnTests(unittest.TestCase):
                 "reason": "judge says a failed",
             },
         )
-        self.assertIsNone(result.outcomes[0].outcome)
-        self.assertEqual(result.outcomes[0].source, "neutral")
-        self.assertIn("judge says a failed", result.outcomes[0].reason)
-        self.assertIn("fabricated", result.outcomes[0].reason)
-        self.assertEqual(self.store.get("a").recent_outcomes, [None])
-        self.assertTrue(any("not applied" in n for n in result.notes))
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
+        self.assertTrue(
+            any(
+                "not applied" in note
+                and "judge says a failed" in note
+                and "fabricated" in note
+                for note in result.notes
+            )
+        )
 
     def test_rejected_citation_does_not_downgrade_mechanical_pass(self) -> None:
         result = finalize_turn(
@@ -359,7 +383,7 @@ class FinalizeTurnTests(unittest.TestCase):
         self.assertIs(result.outcomes[0].outcome, True)
         self.assertEqual(self.store.get("a").recent_outcomes, [True])
 
-    def test_low_confidence_blame_of_unverified_records_neutral(self) -> None:
+    def test_low_confidence_blame_of_unverified_records_nothing(self) -> None:
         result = finalize_turn(
             self.store,
             self.skills,
@@ -373,10 +397,14 @@ class FinalizeTurnTests(unittest.TestCase):
                 "reason": "unsure",
             },
         )
-        self.assertIsNone(result.outcomes[0].outcome)
-        self.assertIn("low confidence", result.outcomes[0].reason)
-        self.assertIn("unsure", result.outcomes[0].reason)
-        self.assertEqual(self.store.get("a").recent_outcomes, [None])
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
+        self.assertTrue(
+            any(
+                "low confidence" in note and "unsure" in note
+                for note in result.notes
+            )
+        )
 
     def test_unused_skill_blame_is_ignored(self) -> None:
         result = finalize_turn(
@@ -392,9 +420,8 @@ class FinalizeTurnTests(unittest.TestCase):
                 "reason": "blame b",
             },
         )
-        outcomes = {o.skill: o for o in result.outcomes}
-        self.assertNotIn("b", outcomes)
-        self.assertIsNone(outcomes["a"].outcome)
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
         self.assertTrue(any("unused skill" in n for n in result.notes))
 
     def test_judge_success_ignores_failure_points_and_neutrals_unverified(self) -> None:
@@ -449,7 +476,7 @@ class FinalizeTurnTests(unittest.TestCase):
         self.assertTrue(any("model offline" in n for n in result.notes))
         self.assertIsNone(result.judge_verdict)
 
-    def test_confident_failure_without_blame_neutrals_unverified(self) -> None:
+    def test_confident_failure_without_blame_records_nothing(self) -> None:
         result = finalize_turn(
             self.store,
             self.skills,
@@ -462,8 +489,11 @@ class FinalizeTurnTests(unittest.TestCase):
                 "reason": "not done",
             },
         )
-        self.assertIsNone(result.outcomes[0].outcome)
-        self.assertEqual(result.outcomes[0].reason, "not done")
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
+        self.assertTrue(
+            any("no valid failure citation" in note for note in result.notes)
+        )
 
 
 if __name__ == "__main__":
