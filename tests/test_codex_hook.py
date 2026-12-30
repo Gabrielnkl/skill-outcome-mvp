@@ -180,7 +180,7 @@ def write_transcript(
 
 
 def write_skill(root: Path, name: str = "demo", verify_run: str | None = None) -> Path:
-    skill_dir = root / ".codex" / "skills" / name
+    skill_dir = root / "skills" / name
     skill_dir.mkdir(parents=True, exist_ok=True)
     verify_block = ""
     if verify_run:
