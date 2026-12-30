@@ -49,11 +49,16 @@ the workspace gained a `use_count` (or run `skill-outcome --root <workspace> lis
   mutations. Mechanical verifiers run first; the optional judge is **off by
   default**.
 - **Recoverable claims:** a claim is `{status: "in_progress", owner, started_at,
-  claimed_at, ...}` guarded by a per-turn lock file. A worker only finalizes
-  (atomic replace) or removes the claim if it still owns it. Duplicate `Stop`
-  events see the live or completed claim and return `duplicate` without
-  recording again; if a worker crashes mid-turn, a later worker reclaims the
-  claim once it is older than `claim_stale_seconds` (default 300s, configurable
+  claimed_at, heartbeat_at, ...}` guarded by a per-turn lock file. A live worker
+  holds an OS liveness lock for the duration of processing and refreshes
+  `heartbeat_at` periodically, so a long-running live worker is never reclaimed
+  merely because processing outlived `claim_stale_seconds`. Telemetry writes
+  (usage and outcomes) re-check ownership under the claim lock before each
+  side effect, and a worker only finalizes (atomic replace) or removes the claim
+  if it still owns it. Duplicate `Stop` events see the live or completed claim
+  and return `duplicate` without recording again; if a worker crashes mid-turn,
+  the OS releases its liveness lock and a later worker reclaims the claim once
+  its heartbeat is older than `claim_stale_seconds` (default 300s, configurable
   in `.skill-outcome/config.json` or `SKILL_OUTCOME_CLAIM_STALE_SECONDS`).
   Legacy `in_progress` markers without timestamps are treated as stale.
 - **Verifier working directory and output:** in the Codex hook, verifiers and
@@ -100,7 +105,8 @@ temporary directory with `SKILL_OUTCOME_INTERNAL=1` set; the default command use
 
 Plugin runtime files live under `${PLUGIN_DATA}` (normally
 `~/.codex/plugins/data/skill-outcome-skill-outcome/`): `pending/`, `processed/`
-(owner-tagged claims/completions plus per-turn `.lock` files), `turns.jsonl`,
+(owner-tagged claims/completions plus per-turn `.lock` and `.alive` files),
+`turns.jsonl`,
 `errors.jsonl`, and temporary judge runs. The project owns
 `<cwd>/.skill-outcome/sidecar.json`, which is file-locked and atomically replaced
 so concurrent hook workers and the CLI can share it. Claim completion writes are

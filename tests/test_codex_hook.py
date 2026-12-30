@@ -15,8 +15,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from skill_outcome.codex_hook import (
+    _claim_is_stale,
     _claim_turn,
     _finalize_claim,
+    _refresh_claim,
     _release_claim,
     handle_stop,
     load_workspace_config,
@@ -33,6 +35,18 @@ def _concurrent_worker(payload: dict, plugin_data: str, queue) -> None:
             payload,
             plugin_data=Path(plugin_data),
             claim_stale_seconds=30.0,
+        )
+        queue.put(report["status"])
+    except Exception as exc:  # pragma: no cover - surfaced through queue
+        queue.put(f"error: {type(exc).__name__}: {exc}")
+
+
+def _long_running_worker(payload: dict, plugin_data: str, queue) -> None:
+    try:
+        report = process_payload(
+            payload,
+            plugin_data=Path(plugin_data),
+            claim_stale_seconds=0.2,
         )
         queue.put(report["status"])
     except Exception as exc:  # pragma: no cover - surfaced through queue
@@ -624,6 +638,91 @@ class ClaimRecoveryTests(unittest.TestCase):
         reloaded = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
         self.assertEqual(reloaded.get("slow").use_count, 1)
         self.assertEqual(reloaded.get("slow").recent_outcomes, [True])
+
+    def test_live_long_running_worker_is_not_reclaimed_past_stale_threshold(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method unavailable")
+        slow_skill = write_skill(
+            self.root,
+            "very-slow",
+            verify_run=(
+                "python3 -c \"import json, time; time.sleep(1.2); "
+                "print(json.dumps({'success': True, 'reason': 'ok'}))\""
+            ),
+        )
+        transcript = self.root / "very-slow.jsonl"
+        write_transcript(
+            transcript,
+            "turn-very-slow",
+            skill_name="very-slow",
+            skill_path=str(slow_skill / "SKILL.md"),
+        )
+        payload = {
+            "session_id": "sess-1",
+            "turn_id": "turn-very-slow",
+            "transcript_path": str(transcript),
+            "cwd": str(self.root),
+            "hook_event_name": "Stop",
+        }
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        store.set_verify_optin("very-slow", True)
+
+        ctx = multiprocessing.get_context("fork")
+        queue = ctx.Queue()
+        worker = ctx.Process(
+            target=_long_running_worker,
+            args=(payload, str(self.plugin_data), queue),
+        )
+        worker.start()
+        marker = self.plugin_data / "processed" / "sess-1-turn-very-slow.json"
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            claim = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else None
+            if claim and claim.get("status") == "in_progress":
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("worker never wrote its claim")
+        # Wait well past the configured stale threshold while the worker is alive.
+        time.sleep(0.5)
+        claim = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(claim["status"], "in_progress")
+        self.assertGreater(claim["heartbeat_at"], claim["claimed_at"])
+        self.assertFalse(
+            _claim_is_stale(claim, now=time.time(), stale_after=0.2)
+        )
+
+        second = process_payload(
+            payload,
+            plugin_data=self.plugin_data,
+            claim_stale_seconds=0.2,
+        )
+        self.assertEqual(second["status"], "duplicate")
+        self.assertEqual(queue.get(timeout=15), "ok")
+        worker.join(timeout=15)
+        self.assertEqual(worker.exitcode, 0)
+        reloaded = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(reloaded.get("very-slow").use_count, 1)
+        self.assertEqual(reloaded.get("very-slow").recent_outcomes, [True])
+        done = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(done["status"], "ok")
+
+    def test_refresh_claim_updates_heartbeat_for_owner_only(self) -> None:
+        marker, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1000.0,
+            owner="owner-a",
+        )
+        self.assertTrue(_refresh_claim(marker, "owner-a"))
+        refreshed = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertGreater(refreshed["heartbeat_at"], 1000.0)
+        self.assertEqual(refreshed["owner"], "owner-a")
+        self.assertFalse(_refresh_claim(marker, "owner-b"))
+        current = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(current["heartbeat_at"], refreshed["heartbeat_at"])
 
 
 class HookEntrypointTests(unittest.TestCase):

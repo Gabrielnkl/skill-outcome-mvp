@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -309,17 +310,61 @@ def _claim_file_lock(marker: Path) -> Iterator[None]:
 
 
 def _claim_is_stale(claim: dict[str, Any], *, now: float, stale_after: float) -> bool:
-    for key in ("claimed_at", "started_at"):
+    timestamps: list[float] = []
+    for key in ("heartbeat_at", "claimed_at", "started_at"):
         raw = claim.get(key)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            return (now - float(raw)) > stale_after
-        if isinstance(raw, str):
+            timestamps.append(float(raw))
+        elif isinstance(raw, str):
             try:
-                return (now - float(raw)) > stale_after
+                timestamps.append(float(raw))
             except ValueError:
                 continue
-    # Legacy/corrupt in-progress claims without a usable timestamp are stale.
-    return True
+    if not timestamps:
+        # Legacy/corrupt in-progress claims without a usable timestamp are stale.
+        return True
+    return (now - max(timestamps)) > stale_after
+
+
+class _ClaimLostError(RuntimeError):
+    """Raised when a worker no longer owns its turn claim before a write."""
+
+
+def _claim_marker_path(plugin_data: Path, session_id: str, turn_id: str) -> Path:
+    name = f"{_safe_name(session_id)}-{_safe_name(turn_id)}"
+    return Path(plugin_data) / "processed" / f"{name}.json"
+
+
+@contextlib.contextmanager
+def _claim_liveness(marker: Path) -> Iterator[bool]:
+    """Hold an OS lock for the lifetime of a live worker.
+
+    The lock is released automatically if the worker crashes, so a live worker
+    cannot be reclaimed even when processing outlives ``claim_stale_seconds``.
+    Non-POSIX platforms fall back to heartbeat/ownership checks only.
+    """
+    marker = Path(marker)
+    if fcntl is None:  # pragma: no cover - non-POSIX fallback
+        yield True
+        return
+    alive_path = marker.with_name(marker.name + ".alive")
+    alive_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(alive_path, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 def _claim_turn(
@@ -336,8 +381,7 @@ def _claim_turn(
     Returns ``(marker_path, owner_id)`` on success, or ``(marker_path, None)``
     when another live worker owns the turn or the turn already completed.
     """
-    name = f"{_safe_name(session_id)}-{_safe_name(turn_id)}"
-    marker = Path(plugin_data) / "processed" / f"{name}.json"
+    marker = _claim_marker_path(plugin_data, session_id, turn_id)
     marker.parent.mkdir(parents=True, exist_ok=True)
     timestamp = time.time() if now is None else float(now)
     owner_id = owner or _new_owner_id()
@@ -353,11 +397,98 @@ def _claim_turn(
             "owner": owner_id,
             "claimed_at": timestamp,
             "started_at": timestamp,
+            "heartbeat_at": timestamp,
             "session_id": session_id,
             "turn_id": turn_id,
         }
         _write_json_atomic(marker, claim)
     return marker, owner_id
+
+
+def _claim_is_owned(marker: Path, owner: str) -> bool:
+    marker = Path(marker)
+    with _claim_file_lock(marker):
+        existing = _read_json_file(marker)
+        return (
+            isinstance(existing, dict)
+            and existing.get("status") == "in_progress"
+            and existing.get("owner") == owner
+        )
+
+
+def _refresh_claim(marker: Path, owner: str) -> bool:
+    """Refresh the heartbeat while ``owner`` still holds an in-progress claim."""
+    marker = Path(marker)
+    with _claim_file_lock(marker):
+        existing = _read_json_file(marker)
+        if not isinstance(existing, dict):
+            return False
+        if existing.get("status") != "in_progress" or existing.get("owner") != owner:
+            return False
+        updated = dict(existing)
+        updated["heartbeat_at"] = time.time()
+        _write_json_atomic(marker, updated)
+        return True
+
+
+class _ClaimHeartbeat:
+    """Background heartbeat keeping a live worker's claim fresh."""
+
+    def __init__(self, marker: Path, owner: str, stale_after: float) -> None:
+        self.marker = Path(marker)
+        self.owner = owner
+        self._stop = threading.Event()
+        interval = max(0.01, min(max(stale_after / 3.0, 0.01), 5.0))
+        self._thread = threading.Thread(
+            target=self._run, args=(interval,), daemon=True
+        )
+
+    def _run(self, interval: float) -> None:
+        while not self._stop.wait(interval):
+            try:
+                if not _refresh_claim(self.marker, self.owner):
+                    return
+            except Exception:
+                return
+
+    def start(self) -> "_ClaimHeartbeat":
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+
+class _OwnedSidecarStore:
+    """Proxy that verifies claim ownership immediately before each side effect."""
+
+    def __init__(self, store: SkillSidecarStore, marker: Path, owner: str) -> None:
+        self._store = store
+        self._marker = Path(marker)
+        self._owner = owner
+
+    def _run_owned(self, action: Callable[[], Any]) -> Any:
+        with _claim_file_lock(self._marker):
+            existing = _read_json_file(self._marker)
+            if not (
+                isinstance(existing, dict)
+                and existing.get("status") == "in_progress"
+                and existing.get("owner") == self._owner
+            ):
+                raise _ClaimLostError("turn claim lost before side effect")
+            return action()
+
+    def record_use(self, skill: str, *args: Any, **kwargs: Any) -> None:
+        self._run_owned(lambda: self._store.record_use(skill, *args, **kwargs))
+
+    def record_outcome(self, skill: str, *args: Any, **kwargs: Any) -> Any:
+        return self._run_owned(
+            lambda: self._store.record_outcome(skill, *args, **kwargs)
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
 
 
 def _finalize_claim(
@@ -454,83 +585,109 @@ def process_payload(
         else max(0.0, float(claim_stale_seconds))
     )
 
-    marker, owner = _claim_turn(
-        data_dir,
-        session_id,
-        turn_id,
-        stale_after=stale_after,
-    )
-    if owner is None:
-        return {"status": "duplicate", "turn_id": turn_id, "session_id": session_id}
+    marker_path = _claim_marker_path(data_dir, session_id, turn_id)
+    with _claim_liveness(marker_path) as alive:
+        if not alive:
+            return {"status": "duplicate", "turn_id": turn_id, "session_id": session_id}
+        marker, owner = _claim_turn(
+            data_dir,
+            session_id,
+            turn_id,
+            stale_after=stale_after,
+        )
+        if owner is None:
+            return {"status": "duplicate", "turn_id": turn_id, "session_id": session_id}
 
-    report: dict[str, Any] = {
-        "status": "ok",
-        "turn_id": turn_id,
-        "session_id": session_id,
-        "cwd": workspace,
-    }
-    try:
-        turn = extract_turn(
-            transcript_path,
-            turn_id=turn_id or None,
-            session_id=session_id,
-            cwd=workspace,
-            last_assistant_message=last_message,
-        )
-        report.update(
-            {
-                "used_skills": list(turn.used_skill_names),
-                "tool_error_count": len(turn.tool_errors),
-                "failed_mutation_count": len(turn.failed_mutations),
-            }
-        )
-        if not turn.used_skill_names:
-            report["status"] = "no_skills"
+        heartbeat = _ClaimHeartbeat(marker, owner, stale_after).start()
+        report: dict[str, Any] = {
+            "status": "ok",
+            "turn_id": turn_id,
+            "session_id": session_id,
+            "cwd": workspace,
+        }
+        try:
+            turn = extract_turn(
+                transcript_path,
+                turn_id=turn_id or None,
+                session_id=session_id,
+                cwd=workspace,
+                last_assistant_message=last_message,
+            )
+            report.update(
+                {
+                    "used_skills": list(turn.used_skill_names),
+                    "tool_error_count": len(turn.tool_errors),
+                    "failed_mutation_count": len(turn.failed_mutations),
+                }
+            )
+            if not turn.used_skill_names:
+                report["status"] = "no_skills"
+                if not _finalize_claim(marker, owner, report):
+                    return {
+                        "status": "claim_lost",
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                    }
+                _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
+                return report
+
+            store = SkillSidecarStore(
+                Path(workspace) / ".skill-outcome" / "sidecar.json"
+            )
+            owned_store = _OwnedSidecarStore(store, marker, owner)
+            for name in turn.used_skill_names:
+                owned_store.record_use(name)
+            skills = load_skills_for_turn(turn, workspace)
+            use_judge = (
+                config.judge_enabled if judge_override is None else judge_override
+            )
+            active_evaluator = evaluator
+            if active_evaluator is None and use_judge:
+                active_evaluator = make_codex_judge(data_dir, config)
+
+            result = finalize_turn(
+                owned_store,
+                skills,
+                turn.used_skill_names,
+                tool_errors=list(turn.tool_errors),
+                failed_mutations=list(turn.failed_mutations),
+                evaluator=active_evaluator,
+                config=OutcomeConfig(
+                    confidence_threshold=config.confidence_threshold,
+                    run=config.run,
+                    verify_budget_seconds=config.verify_budget_seconds,
+                ),
+                task_summary=_format_task_summary(turn),
+                budget=TurnVerifyBudget(config.verify_budget_seconds),
+                cwd=workspace,
+            )
+            report = _result_to_dict(turn, result, cwd=workspace)
             if not _finalize_claim(marker, owner, report):
-                return {"status": "claim_lost", "turn_id": turn_id, "session_id": session_id}
+                return {
+                    "status": "claim_lost",
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                }
             _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
             return report
-
-        store = SkillSidecarStore(Path(workspace) / ".skill-outcome" / "sidecar.json")
-        for name in turn.used_skill_names:
-            store.record_use(name)
-        skills = load_skills_for_turn(turn, workspace)
-        use_judge = config.judge_enabled if judge_override is None else judge_override
-        active_evaluator = evaluator
-        if active_evaluator is None and use_judge:
-            active_evaluator = make_codex_judge(data_dir, config)
-
-        result = finalize_turn(
-            store,
-            skills,
-            turn.used_skill_names,
-            tool_errors=list(turn.tool_errors),
-            failed_mutations=list(turn.failed_mutations),
-            evaluator=active_evaluator,
-            config=OutcomeConfig(
-                confidence_threshold=config.confidence_threshold,
-                run=config.run,
-                verify_budget_seconds=config.verify_budget_seconds,
-            ),
-            task_summary=_format_task_summary(turn),
-            budget=TurnVerifyBudget(config.verify_budget_seconds),
-            cwd=workspace,
-        )
-        report = _result_to_dict(turn, result, cwd=workspace)
-        if not _finalize_claim(marker, owner, report):
-            return {"status": "claim_lost", "turn_id": turn_id, "session_id": session_id}
-        _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
-        return report
-    except Exception as exc:
-        _append_error(data_dir, "process_payload", exc)
-        report["status"] = "error"
-        report["error"] = f"{type(exc).__name__}: {exc}"
-        try:
-            if not _finalize_claim(marker, owner, report):
-                report["status"] = "claim_lost"
-        except OSError:
-            pass
-        return report
+        except _ClaimLostError:
+            return {
+                "status": "claim_lost",
+                "turn_id": turn_id,
+                "session_id": session_id,
+            }
+        except Exception as exc:
+            _append_error(data_dir, "process_payload", exc)
+            report["status"] = "error"
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                if not _finalize_claim(marker, owner, report):
+                    report["status"] = "claim_lost"
+            except OSError:
+                pass
+            return report
+        finally:
+            heartbeat.stop()
 
 
 def _run_worker(spool_path: Path) -> int:
