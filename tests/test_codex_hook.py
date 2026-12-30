@@ -117,7 +117,10 @@ def write_transcript(
                             ),
                         }
                     ],
-                    "internal_chat_message_metadata_passthrough": {"turn_id": turn_id},
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": turn_id,
+                        "content_item_kinds": ["skills.selected_skill_instructions"],
+                    },
                 },
             }
         )
@@ -177,7 +180,7 @@ def write_transcript(
 
 
 def write_skill(root: Path, name: str = "demo", verify_run: str | None = None) -> Path:
-    skill_dir = root / ".codex" / "skills" / name
+    skill_dir = root / "skills" / name
     skill_dir.mkdir(parents=True, exist_ok=True)
     verify_block = ""
     if verify_run:
@@ -220,7 +223,9 @@ class MechanicalVerifierHookTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
-        self.store.set_verify_optin("demo", True)
+        self.store.set_verify_optin(
+            "demo", True, identity=str(self.skill_dir.resolve())
+        )
         self.skill_md = self.skill_dir / "SKILL.md"
 
     def payload(self, turn_id: str, transcript: Path) -> dict:
@@ -672,7 +677,7 @@ class ClaimRecoveryTests(unittest.TestCase):
             "hook_event_name": "Stop",
         }
         store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
-        store.set_verify_optin("demo", True)
+        store.set_verify_optin("demo", True, identity=str(skill_dir.resolve()))
 
     def test_claim_is_owner_and_start_time_and_only_owner_finalizes(self) -> None:
         marker, owner = _claim_turn(
@@ -890,7 +895,7 @@ class ClaimRecoveryTests(unittest.TestCase):
             "hook_event_name": "Stop",
         }
         store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
-        store.set_verify_optin("slow", True)
+        store.set_verify_optin("slow", True, identity=str(slow_skill.resolve()))
 
         ctx = multiprocessing.get_context("fork")
         queue = ctx.Queue()
@@ -938,7 +943,9 @@ class ClaimRecoveryTests(unittest.TestCase):
             "hook_event_name": "Stop",
         }
         store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
-        store.set_verify_optin("very-slow", True)
+        store.set_verify_optin(
+            "very-slow", True, identity=str(slow_skill.resolve())
+        )
 
         ctx = multiprocessing.get_context("fork")
         queue = ctx.Queue()

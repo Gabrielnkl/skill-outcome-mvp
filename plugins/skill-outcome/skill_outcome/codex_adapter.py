@@ -192,6 +192,20 @@ def _extract_injected_skills(text: str) -> list[UsedSkill]:
     return skills
 
 
+def _is_selected_skill_instructions(message: dict[str, Any]) -> bool:
+    """Only Codex-tagged skill injection messages may establish skill use.
+
+    A user can type text that looks like a ``<skill>`` block. The passthrough
+    metadata is supplied by Codex and distinguishes selected skill content
+    from ordinary user text in the rollout.
+    """
+    metadata = message.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(metadata, dict):
+        return False
+    kinds = metadata.get("content_item_kinds")
+    return isinstance(kinds, list) and "skills.selected_skill_instructions" in kinds
+
+
 def _command_script(item: dict[str, Any]) -> str:
     command = item.get("command")
     if isinstance(command, str):
@@ -412,7 +426,7 @@ def extract_turn(
                 role = pl.get("role")
                 text = _content_text(pl)
                 if role == "user":
-                    if "<skill>" in text:
+                    if _is_selected_skill_instructions(pl) and "<skill>" in text:
                         injected.extend(_extract_injected_skills(text))
                     elif (
                         text

@@ -37,6 +37,7 @@ class SidecarRecord:
     use_count: int = 0
     last_used_at: str | None = None
     verify_optin: bool = False
+    verify_optin_identity: str | None = None
     recent_outcomes: list[bool | None] = field(default_factory=list)
     recent_outcome_reasons: list[str] = field(default_factory=list)
     needs_review: bool = False
@@ -50,6 +51,7 @@ class SidecarRecord:
             "use_count": self.use_count,
             "last_used_at": self.last_used_at,
             "verify_optin": self.verify_optin,
+            "verify_optin_identity": self.verify_optin_identity,
             "recent_outcomes": self.recent_outcomes,
             "recent_outcome_reasons": self.recent_outcome_reasons,
             "needs_review": self.needs_review,
@@ -88,6 +90,11 @@ class SidecarRecord:
             use_count=int(data.get("use_count") or 0),
             last_used_at=data.get("last_used_at"),
             verify_optin=bool(data.get("verify_optin") or False),
+            verify_optin_identity=(
+                data.get("verify_optin_identity")
+                if isinstance(data.get("verify_optin_identity"), str)
+                else None
+            ),
             recent_outcomes=outcomes,
             recent_outcome_reasons=reasons,
             needs_review=bool(data.get("needs_review") or False),
@@ -323,19 +330,26 @@ class SkillSidecarStore:
             self._save_locked()
             return rec
 
-    def set_verify_optin(self, skill: str, enabled: bool) -> SidecarRecord:
+    def set_verify_optin(
+        self, skill: str, enabled: bool, *, identity: str | None = None
+    ) -> SidecarRecord:
         with self._lock, self._file_lock(exclusive=True):
             self._sync_locked()
             rec = self._record_locked(skill)
             rec.verify_optin = bool(enabled)
+            rec.verify_optin_identity = identity if enabled else None
             self._save_locked()
             return rec
 
-    def is_verify_opted_in(self, skill: str) -> bool:
+    def is_verify_opted_in(self, skill: str, *, identity: str | None = None) -> bool:
         with self._lock, self._file_lock(exclusive=False):
             self._sync_locked()
             rec = self._records.get(skill)
-            return bool(rec and rec.verify_optin)
+            if rec is None or not rec.verify_optin:
+                return False
+            if identity is not None:
+                return rec.verify_optin_identity == identity
+            return True
 
     def needs_review_skills(self) -> list[str]:
         with self._lock, self._file_lock(exclusive=False):
