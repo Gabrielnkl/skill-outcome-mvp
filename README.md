@@ -13,7 +13,7 @@ This repo is a clean-room, self-contained Python implementation of the PR's core
 | **Sidecar telemetry** | `skill_outcome/sidecar.py` | Bounded 20-sample outcome window (`True` pass, `False` fail, `None` neutral), aligned reasons, `failure_rate()`, `needs_review` flag (on at ≥50% failures with ≥4 samples, off on recovery, cleared on archive), atomic JSON persistence. |
 | **Per-turn attribution** | `skill_outcome/turn_context.py` | Immutable `ContextVar` accumulator armed at turn start, written through the single `bump_use()` chokepoint, disarmed at turn end. Child contexts/subagents cannot pollute the parent turn. |
 | **Opt-in verifiers** | `skill_outcome/verify.py` | `SKILL.md` declares `metadata.hermes.verify` (`run`, `applicability_check`, `timeout_seconds`). Runs strict-JSON verifier subprocesses with a shared turn budget. Non-zero applicability probe → `SKIP` (recorded as nothing). |
-| **Trust boundary** | `skill_outcome/verify.py` | Declaring a verifier is not consent. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
+| **Trust boundary** | `skill_outcome/verify.py`, `skill_outcome/trust.py` | Declaring a verifier is not consent. Provenance comes from trusted discovery context (user-managed trust file and known local roots), never from `SKILL.md` metadata. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
 | **Outcome judge + citation gate** | `skill_outcome/outcome.py` | Balanced JSON extraction, numbered per-turn evidence catalog (verifier verdicts, tool errors, failed file mutations), mechanical validation of every blame citation, down-only attribution, eval failure never breaks the turn. |
 | **Curator reporting** | `skill_outcome/curator.py` | `needs_review` list, priority candidates (needs_review first, then failure rate), `no_signal=` and `recent_unknown=` diagnostics. |
 | **Codex adapter** | `skill_outcome/codex_adapter.py` | Extracts per-turn skills (`<skill>` blocks + successful `SKILL.md` reads), tool/MCP errors, failed mutations (including code-mode `apply_patch`), prompt and final answer from Codex rollout JSONL. |
@@ -193,6 +193,55 @@ finally:
 
 `evaluator` receives a prompt containing the used skills and numbered evidence catalog, and should return the judge JSON described in `build_judge_prompt()`.
 
+## Trusted provenance
+
+Verifier eligibility is **not** granted by `metadata.hermes.provenance` in
+`SKILL.md`. That field is parsed as descriptive metadata only
+(`Skill.declared_provenance`) and is never consulted for eligibility. A skill
+cannot make itself eligible by editing its own `SKILL.md`.
+
+Provenance is resolved from trusted discovery context instead:
+
+1. **User-managed trust file** at `~/.config/skill-outcome/trust.json`
+   (override with `SKILL_OUTCOME_TRUST_FILE`). Entries win over root defaults:
+
+   ```json
+   {
+     "skills": {
+       "my-skill": "agent_created",
+       "vendor-skill": "bundled"
+     },
+     "roots": [
+       {"path": "/opt/company-skills", "provenance": "curator_managed"}
+     ]
+   }
+   ```
+
+   Manage per-skill entries with:
+
+   ```bash
+   skill-outcome trust set my-skill --provenance agent_created
+   skill-outcome trust list
+   skill-outcome trust remove my-skill
+   ```
+
+2. **Known user roots:** `~/.codex/skills` and `~/.agents/skills` resolve to
+   `curator_managed`; `~/.codex/plugins/cache` resolves to `external`.
+3. **Known workspace roots:** `<workspace>/skills` resolves to
+   `agent_created`; project-local `.codex/skills` and `.agents/skills` resolve
+   to `unmanaged`.
+4. **Everything else** resolves to `unmanaged`.
+
+The eligibility policy is unchanged: `agent_created` and `curator_managed` are
+always eligible; `bundled` is eligible only with `--prune-builtins`;
+`hub_installed`, `external`, `protected`, and `unmanaged` are never eligible.
+Disabling a verifier is always allowed. `skill-outcome verify --provenance` is
+rejected as an eligibility override; use the trusted config flow above.
+
+Current limits: provenance is local path/name based and not cryptographically
+verified; the trust file and the project sidecar (`.skill-outcome/sidecar.json`)
+are user-owned files, and eligibility is enforced at opt-in time.
+
 ## Declaring a verifier
 
 ```markdown
@@ -201,7 +250,6 @@ name: pdf-report
 description: Generate a PDF report and verify it.
 metadata:
   hermes:
-    provenance: agent_created
     verify:
       run: python3 verify.py
       applicability_check: test -f output.txt
@@ -225,6 +273,7 @@ src/skill_outcome/
   outcome.py       judge parsing, evidence catalog, citation gate, finalize_turn
   curator.py       needs_review report + priority candidates
   skills.py        SKILL.md discovery
+  trust.py         trusted provenance resolution (roots + user trust file)
   frontmatter.py   dependency-free YAML-subset frontmatter parser
   codex_adapter.py Codex transcript JSONL -> turn evidence
   codex_hook.py    Codex Stop hook + detached worker + optional codex judge
@@ -234,7 +283,7 @@ plugins/skill-outcome/  Codex plugin (manifest, hooks, vendored package)
 scripts/sync_plugin.py  sync src/skill_outcome into the plugin bundle
 docs/              probe findings
 examples/          sample skills + end-to-end demo
-tests/             95 stdlib unittest tests (+ sanitized Codex fixtures)
+tests/             stdlib unittest suite (+ sanitized Codex fixtures)
 ```
 
 ## MVP scope vs. the original PR

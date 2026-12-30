@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 from .codex_adapter import discover_workspace_skills
 from .curator import curated_report
 from .models import Provenance, SkillState
 from .sidecar import SkillSidecarStore
+from .trust import (
+    load_trust_config,
+    load_trust_roots,
+    remove_trusted_skill,
+    set_trusted_skill,
+    trust_file_path,
+)
 from .verify import VerifyOptInError, is_verify_optin_eligible, set_verify_optin
 
 
@@ -65,13 +71,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if skill is None:
         print(f"error: unknown skill {args.name!r}", file=sys.stderr)
         return 2
-    if args.provenance:
-        try:
-            provenance = Provenance(args.provenance)
-        except ValueError:
-            print(f"error: invalid provenance {args.provenance!r}", file=sys.stderr)
-            return 2
-        skill = replace(skill, provenance=provenance)
+    if args.provenance and not args.disable:
+        print(
+            "error: --provenance cannot grant verifier eligibility; configure "
+            "trusted provenance with `skill-outcome trust set`",
+            file=sys.stderr,
+        )
+        return 1
     try:
         set_verify_optin(
             store,
@@ -87,6 +93,32 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         print(f"verifier enabled for {skill.name}")
     return 0
+
+
+def _cmd_trust(args: argparse.Namespace) -> int:
+    if args.trust_command == "set":
+        set_trusted_skill(args.name, args.provenance)
+        print(f"trusted provenance for {args.name}: {args.provenance}")
+        return 0
+    if args.trust_command == "remove":
+        if remove_trusted_skill(args.name):
+            print(f"removed trusted provenance for {args.name}")
+        else:
+            print(f"no trusted provenance configured for {args.name}")
+        return 0
+    if args.trust_command == "list":
+        skills = load_trust_config()
+        roots = load_trust_roots()
+        print(f"trust file: {trust_file_path()}")
+        if not skills and not roots:
+            print("no trusted provenance configured")
+            return 0
+        for name in sorted(skills):
+            print(f"skill {name}: {skills[name].value}")
+        for root, provenance in roots:
+            print(f"root {root}: {provenance.value}")
+        return 0
+    return 2
 
 
 def _cmd_curator_status(args: argparse.Namespace) -> int:
@@ -130,10 +162,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--provenance",
         choices=[p.value for p in Provenance],
-        help="override discovered skill provenance",
+        help=argparse.SUPPRESS,
     )
     p_verify.add_argument("--prune-builtins", action="store_true")
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_trust = sub.add_parser(
+        "trust", help="manage trusted provenance in the user trust file"
+    )
+    trust_sub = p_trust.add_subparsers(dest="trust_command", required=True)
+    p_trust_set = trust_sub.add_parser("set", help="trust a skill name's provenance")
+    p_trust_set.add_argument("name")
+    p_trust_set.add_argument(
+        "--provenance",
+        choices=[p.value for p in Provenance],
+        required=True,
+    )
+    p_trust_set.set_defaults(func=_cmd_trust)
+    p_trust_remove = trust_sub.add_parser("remove", help="remove a trusted entry")
+    p_trust_remove.add_argument("name")
+    p_trust_remove.set_defaults(func=_cmd_trust)
+    p_trust_list = trust_sub.add_parser("list", help="show trusted provenance")
+    p_trust_list.set_defaults(func=_cmd_trust)
+    p_trust.set_defaults(func=_cmd_trust)
 
     p_curator = sub.add_parser("curator", help="curator reporting")
     curator_sub = p_curator.add_subparsers(dest="curator_command", required=True)

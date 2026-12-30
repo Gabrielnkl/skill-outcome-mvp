@@ -35,6 +35,12 @@ from .sidecar import (
     SkillSidecarStore,
 )
 from .skills import discover_skills, load_skill, parse_skill_markdown
+from .trust import (
+    load_trust_config,
+    load_trust_roots,
+    provenance_for_path,
+    trust_file_path,
+)
 from .turn_context import (
     TurnAccumulator,
     arm_turn_skill_accumulator,
@@ -93,11 +99,15 @@ __all__ = [
     "finalize_turn",
     "is_verify_optin_eligible",
     "load_skill",
+    "load_trust_config",
+    "load_trust_roots",
     "parse_judge_verdict",
     "parse_skill_markdown",
+    "provenance_for_path",
     "run_turn_verifiers",
     "run_verifier",
     "set_verify_optin",
+    "trust_file_path",
     "turn_used_skills",
     "validate_citation",
 ]

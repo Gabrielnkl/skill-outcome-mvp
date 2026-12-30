@@ -47,13 +47,14 @@ class VerifyConfig:
 
 @dataclass(frozen=True)
 class Skill:
-    """A discovered skill and its declared metadata."""
+    """A discovered skill with trusted provenance and descriptive metadata."""
 
     name: str
     path: str
     provenance: Provenance = Provenance.UNMANAGED
     description: str = ""
     verify: VerifyConfig | None = None
+    declared_provenance: str | None = None
 
 
 @dataclass(frozen=True)

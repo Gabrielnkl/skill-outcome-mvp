@@ -24,7 +24,8 @@ from typing import Any, Iterable
 from urllib.parse import unquote, urlparse
 
 from .models import FileMutation, Provenance, Skill, ToolError
-from .skills import parse_skill_markdown
+from .skills import load_skill, parse_skill_markdown
+from .trust import load_trust_config, load_trust_roots, provenance_for_path
 
 _SKILL_BLOCK_RE = re.compile(r"<skill>(.*?)</skill>", re.DOTALL)
 _SKILL_NAME_RE = re.compile(r"<name>\s*(.*?)\s*</name>", re.DOTALL)
@@ -485,25 +486,35 @@ def extract_turn(
 
 
 def load_skills_for_turn(turn: CodexTurn, cwd: str | None = None) -> dict[str, Skill]:
-    """Build the skill catalog needed by finalize_turn for this turn's skills."""
+    """Build the skill catalog needed by finalize_turn for this turn's skills.
+
+    Provenance comes from trusted path/config resolution, never from SKILL.md
+    metadata.
+    """
+    trust = load_trust_config()
+    trust_roots = load_trust_roots()
     skills: dict[str, Skill] = {}
     for used in turn.used_skills:
         path = used.path
         skill_dir = Path(path).parent if path.endswith("SKILL.md") else Path(path)
-        file_path = skill_dir / "SKILL.md"
+        provenance = provenance_for_path(
+            used.name,
+            skill_dir,
+            workspace_root=cwd,
+            trust=trust,
+            roots=trust_roots,
+        )
         skill: Skill | None = None
         try:
-            if file_path.is_file():
-                skill = parse_skill_markdown(
-                    file_path.read_text(encoding="utf-8"), path=str(skill_dir)
-                )
+            if (skill_dir / "SKILL.md").is_file():
+                skill = load_skill(skill_dir, provenance=provenance)
         except Exception:
             skill = None
         if skill is None:
             skill = Skill(
                 name=used.name,
                 path=str(skill_dir) if path else (cwd or ""),
-                provenance=Provenance.UNMANAGED,
+                provenance=provenance,
             )
         skills[used.name] = replace(skill, name=used.name)
     return skills
@@ -517,33 +528,40 @@ def discover_workspace_skills(
     Project roots (``skills/``, ``.codex/skills/``, ``.agents/skills/``) come
     first. With ``include_global=True``, global roots and plugin cache skills
     (namespaced ``plugin:skill``) are added too, matching how the hook resolves
-    skills from transcript paths.
+    skills from transcript paths. Provenance is resolved from trusted roots and
+    the user-managed trust file.
     """
-    from .skills import load_skill
-
     root = Path(cwd)
-    roots = [
-        root / "skills",
-        root / ".codex" / "skills",
-        root / ".agents" / "skills",
+    trust = load_trust_config()
+    trust_roots = load_trust_roots()
+    workspace_roots = [
+        (root / "skills", root),
+        (root / ".codex" / "skills", root),
+        (root / ".agents" / "skills", root),
     ]
+    global_roots = []
     if include_global:
         home = Path.home()
-        roots.extend(
+        global_roots.extend(
             [
-                home / ".codex" / "skills",
-                home / ".agents" / "skills",
+                (home / ".codex" / "skills", None),
+                (home / ".agents" / "skills", None),
             ]
         )
     found: dict[str, Skill] = {}
-    for skills_dir in roots:
+    for skills_dir, workspace_root in [*workspace_roots, *global_roots]:
         if not skills_dir.is_dir():
             continue
         for child in sorted(skills_dir.iterdir()):
             if not child.is_dir() or not (child / "SKILL.md").is_file():
                 continue
             try:
-                skill = load_skill(child)
+                skill = load_skill(
+                    child,
+                    workspace_root=workspace_root,
+                    trust=trust,
+                    trust_roots=trust_roots,
+                )
             except Exception:
                 continue
             found.setdefault(skill.name, skill)
@@ -560,9 +578,19 @@ def discover_workspace_skills(
                         if not child.is_dir() or not (child / "SKILL.md").is_file():
                             continue
                         try:
-                            skill = load_skill(child)
+                            skill = load_skill(child, provenance=Provenance.UNMANAGED)
                         except Exception:
                             continue
                         namespaced = f"{plugin_entry.name}:{skill.name}"
-                        found.setdefault(namespaced, replace(skill, name=namespaced))
+                        provenance = provenance_for_path(
+                            namespaced,
+                            child,
+                            workspace_root=None,
+                            trust=trust,
+                            roots=trust_roots,
+                        )
+                        found.setdefault(
+                            namespaced,
+                            replace(skill, name=namespaced, provenance=provenance),
+                        )
     return found

@@ -199,7 +199,9 @@ class SkillLoadingTests(unittest.TestCase):
             )
             skills = load_skills_for_turn(turn, str(root))
             self.assertIn("demo", skills)
-            self.assertEqual(skills["demo"].provenance, Provenance.AGENT_CREATED)
+            # Skill metadata is descriptive only; .codex/skills is unmanaged.
+            self.assertEqual(skills["demo"].provenance, Provenance.UNMANAGED)
+            self.assertEqual(skills["demo"].declared_provenance, "agent_created")
             self.assertIsNotNone(skills["demo"].verify)
             self.assertEqual(skills["demo"].verify.run, "python3 verify.py")
 
@@ -234,6 +236,9 @@ class SkillLoadingTests(unittest.TestCase):
                 )
             found = discover_workspace_skills(root)
             self.assertEqual(sorted(found), ["alpha", "beta", "gamma"])
+            self.assertEqual(found["alpha"].provenance, Provenance.UNMANAGED)
+            self.assertEqual(found["beta"].provenance, Provenance.UNMANAGED)
+            self.assertEqual(found["gamma"].provenance, Provenance.AGENT_CREATED)
 
             home = root / "home"
             global_dir = home / ".codex" / "skills" / "global-skill"
@@ -256,10 +261,20 @@ class SkillLoadingTests(unittest.TestCase):
             (plugin_skill / "SKILL.md").write_text(
                 "---\nname: helper\ndescription: p\n---\n", encoding="utf-8"
             )
-            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            env = {
+                "HOME": str(home),
+                "SKILL_OUTCOME_TRUST_FILE": str(home / "trust.json"),
+            }
+            with mock.patch.dict(os.environ, env):
                 all_found = discover_workspace_skills(root, include_global=True)
             self.assertIn("global-skill", all_found)
             self.assertIn("my-plugin:helper", all_found)
+            self.assertEqual(
+                all_found["global-skill"].provenance, Provenance.CURATOR_MANAGED
+            )
+            self.assertEqual(
+                all_found["my-plugin:helper"].provenance, Provenance.EXTERNAL
+            )
 
 
 if __name__ == "__main__":

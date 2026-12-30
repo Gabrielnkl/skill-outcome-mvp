@@ -45,7 +45,9 @@ metadata:
         skill = parse_skill_markdown(text, path="/tmp/pdf-report")
         self.assertEqual(skill.name, "pdf-report")
         self.assertEqual(skill.description, "Generate a PDF report")
-        self.assertEqual(skill.provenance, Provenance.AGENT_CREATED)
+        # Metadata is descriptive only; provenance requires trusted context.
+        self.assertEqual(skill.provenance, Provenance.UNMANAGED)
+        self.assertEqual(skill.declared_provenance, "agent_created")
         self.assertIsNotNone(skill.verify)
         self.assertEqual(skill.verify.run, "python3 verify.py")
         self.assertEqual(skill.verify.applicability_check, "test -f out.pdf")
