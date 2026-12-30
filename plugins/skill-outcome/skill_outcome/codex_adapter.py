@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote, urlparse
 
-from .models import FileMutation, Provenance, Skill, ToolError
+from .models import FileMutation, Provenance, Skill, SuccessfulAction, ToolError
 from .skills import load_skill, parse_skill_markdown
 from .trust import load_trust_config, load_trust_roots, provenance_for_path
 
@@ -78,6 +78,8 @@ class CodexTurn:
     final_answer: str = ""
     tool_errors: tuple[ToolError, ...] = ()
     failed_mutations: tuple[FileMutation, ...] = ()
+    successful_actions: tuple[SuccessfulAction, ...] = ()
+    transcript_error: str | None = None
 
     @property
     def used_skill_names(self) -> tuple[str, ...]:
@@ -116,8 +118,10 @@ def _output_text(pl: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _load_transcript(transcript_path: str) -> list[dict[str, Any]]:
+def _load_transcript(transcript_path: str) -> tuple[list[dict[str, Any]], str | None]:
     entries: list[dict[str, Any]] = []
+    if not transcript_path:
+        return entries, "transcript path is empty"
     try:
         with open(transcript_path, encoding="utf-8") as handle:
             for raw in handle:
@@ -130,9 +134,9 @@ def _load_transcript(transcript_path: str) -> list[dict[str, Any]]:
                     continue
                 if isinstance(item, dict):
                     entries.append(item)
-    except OSError:
-        return []
-    return entries
+    except (OSError, UnicodeError) as exc:
+        return [], f"could not read transcript: {exc}"
+    return entries, None
 
 
 def _default_turn_id(entries: Iterable[dict[str, Any]]) -> str:
@@ -266,6 +270,11 @@ def _extract_read_skills(item: dict[str, Any], cwd: str) -> list[UsedSkill]:
         if not os.path.isabs(token):
             token = os.path.join(command_cwd, token)
         token = os.path.normpath(token)
+        # Listing/search commands can contain SKILL.md as a glob (for example
+        # ``rg --files -g SKILL.md``). Only count a skill when that exact file
+        # exists and was therefore a plausible successful read target.
+        if not Path(token).is_file():
+            continue
         name = _skill_name_from_path(token)
         if not name or name in seen:
             continue
@@ -339,7 +348,7 @@ def extract_turn(
     last_assistant_message: str = "",
 ) -> CodexTurn:
     """Parse one turn's prompt, skills, final answer, errors, and mutations."""
-    entries = _load_transcript(transcript_path)
+    entries, transcript_error = _load_transcript(transcript_path)
     target_turn = turn_id or _default_turn_id(entries)
     effective_session = session_id
     effective_cwd = cwd
@@ -360,6 +369,8 @@ def extract_turn(
     task_complete_message = ""
     tool_errors: list[ToolError] = []
     failed_mutations: list[FileMutation] = []
+    successful_actions: list[SuccessfulAction] = []
+    successful_action_keys: set[tuple[str, str]] = set()
     mutation_keys: set[tuple[str, str]] = set()
     pending_patch_calls: dict[str, str] = {}
 
@@ -369,6 +380,14 @@ def extract_turn(
             return
         mutation_keys.add(key)
         failed_mutations.append(FileMutation(path=path, error=error))
+
+    def add_successful_action(tool: str, summary: str) -> None:
+        summary = " ".join(summary.split())[:300]
+        key = (tool, summary)
+        if not summary or key in successful_action_keys or len(successful_actions) >= 40:
+            return
+        successful_action_keys.add(key)
+        successful_actions.append(SuccessfulAction(tool=tool, summary=summary))
 
     for entry, pl in _iter_turn_entries(entries, target_turn):
         entry_type = entry.get("type")
@@ -434,6 +453,12 @@ def extract_turn(
                         tool_errors.append(
                             ToolError("shell", _command_error_message(item))
                         )
+                    elif item.get("status") == "completed" and exit_code == 0:
+                        script = _command_script(item).strip()
+                        summary = "successful command"
+                        if script:
+                            summary += f": {script[:240]}"
+                        add_successful_action("shell", summary)
                 elif item_type == "McpToolCall":
                     result = item.get("result")
                     failed = (
@@ -463,6 +488,18 @@ def extract_turn(
                                 add_mutation(str(path), detail)
                         else:
                             add_mutation("<unknown>", detail)
+                    elif status == "completed":
+                        changes = item.get("changes")
+                        if isinstance(changes, dict):
+                            for path, change in changes.items():
+                                operation = (
+                                    str(change.get("type") or "changed")
+                                    if isinstance(change, dict)
+                                    else "changed"
+                                )
+                                add_successful_action(
+                                    "file_change", f"{operation} {path}"
+                                )
             elif kind == "task_complete":
                 msg = pl.get("last_agent_message")
                 if isinstance(msg, str) and msg:
@@ -482,6 +519,8 @@ def extract_turn(
         final_answer=final_answer or last_agent_text or task_complete_message or last_assistant_message,
         tool_errors=tuple(tool_errors),
         failed_mutations=tuple(failed_mutations),
+        successful_actions=tuple(successful_actions),
+        transcript_error=transcript_error,
     )
 
 

@@ -34,6 +34,7 @@ class EvidenceKind(str, Enum):
     VERIFIER = "verifier"
     TOOL_ERROR = "tool_error"
     FILE_MUTATION = "file_mutation"
+    SUCCESSFUL_ACTION = "successful_action"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,14 @@ class FileMutation:
 
 
 @dataclass(frozen=True)
+class SuccessfulAction:
+    """A concise transcript summary of a completed command or file change."""
+
+    tool: str
+    summary: str
+
+
+@dataclass(frozen=True)
 class EvidenceItem:
     """A numbered item in this turn's evidence catalog."""
 
@@ -93,7 +102,7 @@ class EvidenceItem:
 
 @dataclass(frozen=True)
 class FailureCitation:
-    """A judge's blame for one skill, citing evidence IDs (or legacy bare name)."""
+    """A judge's blame for one skill, with evidence IDs required for acceptance."""
 
     skill: str
     evidence: tuple[int, ...] = ()

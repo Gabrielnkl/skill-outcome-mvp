@@ -16,7 +16,7 @@ This repo is a clean-room, self-contained Python implementation of the PR's core
 | **Trust boundary** | `skill_outcome/verify.py`, `skill_outcome/trust.py` | Declaring a verifier is not consent. Provenance comes from trusted discovery context (user-managed trust file and known local roots), never from `SKILL.md` metadata. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
 | **Outcome judge + citation gate** | `skill_outcome/outcome.py` | Balanced JSON extraction, numbered per-turn evidence catalog (verifier verdicts, tool errors, failed file mutations), mechanical validation of every blame citation, down-only attribution, eval failure never breaks the turn. |
 | **Curator reporting** | `skill_outcome/curator.py` | `needs_review` list, priority candidates (needs_review first, then failure rate), `no_signal=` and `recent_unknown=` diagnostics. |
-| **Codex adapter** | `skill_outcome/codex_adapter.py` | Extracts per-turn skills (`<skill>` blocks + successful `SKILL.md` reads), tool/MCP errors, failed mutations (including code-mode `apply_patch`), prompt and final answer from Codex rollout JSONL. |
+| **Codex adapter** | `skill_outcome/codex_adapter.py` | Extracts per-turn skills (`<skill>` blocks + successful reads of an existing `SKILL.md`), successful command/file-change summaries, tool/MCP errors, failed mutations (including code-mode `apply_patch`), prompt and final answer from Codex rollout JSONL. |
 | **Codex plugin** | `plugins/skill-outcome/` | `Stop` + `Interrupt` hooks. `Stop` spools the payload and exits immediately; a detached worker runs verifiers/judge and writes `<cwd>/.skill-outcome/sidecar.json`. `Interrupt` discards the pending spool (interrupted turns are skipped). |
 | **CLI** | `skill_outcome/cli.py` | `list` (with Verify column), `verify <name> [--disable]`, `curator status`, `record`. Discovers `skills/`, `.codex/skills/`, `.agents/skills/`, global roots, and plugin cache skills. |
 
@@ -119,6 +119,10 @@ and the CLI can share it idempotently. Claim completion writes are atomic and
 owner-checked; a crashed worker's claim is reclaimed only after the configured
 stale threshold.
 
+Each completed turn log retains the judge verdict fields and the numbered
+evidence catalog (up to 100 entries, with each evidence text capped at 500
+characters) so a `failure_points` citation can be inspected after the turn.
+
 ### Editing the plugin bundle
 
 Codex materializes plugins into its cache, so `plugins/skill-outcome/skill_outcome/`
@@ -144,10 +148,12 @@ live in `tests/fixtures/codex/`.
 - Judge failure (`task_succeeded: false`) records **FAIL** for an unverified skill only through a valid failure citation, and only when `confidence >= confidence_threshold` (except a citation to the exact skill's verifier **FAIL**, which is hard `False` regardless of confidence). Missing, rejected, or low-confidence citations record **nothing** for that skill; the judge's reason is preserved in notes.
 - Judge `failure_points` are citations: `{"skill": "<name>", "evidence": [<catalog ids>]}`.
   - Citation to the exact skill's verifier **FAIL** → hard `False` regardless of confidence.
-  - Citation to tool-error / file-mutation evidence, or a legacy bare name → confidence-gated (`>= threshold` records `False`; below records nothing).
-  - Fabricated IDs, cited **PASS** results, and another skill's **FAIL** → rejected; record nothing for that skill and retain the rejection reason in notes.
+  - Citations must include at least one real evidence ID. Legacy bare-name and empty-evidence citations are rejected.
+  - Citation to tool-error / failed file-mutation evidence → confidence-gated (`>= threshold` records `False`; below records nothing).
+  - Successful command/file-change summaries are included as context but cannot support blame. Fabricated IDs, successful evidence, cited verifier **PASS** results, and another skill's **FAIL** are rejected; record nothing for that skill and retain the rejection reason in notes.
 - Malformed or non-JSON judge output (including JSON lost to stdout truncation) → judge evaluation fails, records nothing for unverified skills, and does not break the turn; mechanical verifier outcomes are still recorded.
 - Judge only runs when a verifier failed, an unverified skill ran, or `OutcomeConfig(run="always")`.
+- A missing/unreadable rollout transcript is logged as `missing_transcript`, separate from a readable turn with no detected skills.
 - A skill is recorded at most once per turn; valid eval blame can override a narrow verifier PASS.
 
 ## Quickstart

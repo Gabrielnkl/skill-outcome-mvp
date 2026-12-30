@@ -81,6 +81,7 @@ def write_transcript(
     prompt: str = "do the task",
     final_answer: str = "done",
     failed_command: str | None = None,
+    successful_command: str | None = None,
 ) -> None:
     lines: list[dict] = [
         {
@@ -134,6 +135,24 @@ def write_transcript(
                         "status": "failed",
                         "exit_code": 7,
                         "aggregated_output": "boom output",
+                    },
+                },
+            }
+        )
+    if successful_command:
+        lines.append(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": turn_id,
+                    "item": {
+                        "type": "CommandExecution",
+                        "command": ["/usr/bin/bash", "-lc", successful_command],
+                        "cwd": "file://" + str(path.parent),
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "",
                     },
                 },
             }
@@ -300,6 +319,7 @@ class MechanicalVerifierHookTests(unittest.TestCase):
             skill_name="plain",
             skill_path=str(skill_dir / "SKILL.md"),
             failed_command="rm -rf /forbidden",
+            successful_command="printf DONE > output.txt",
         )
         prompts: list[str] = []
 
@@ -324,8 +344,25 @@ class MechanicalVerifierHookTests(unittest.TestCase):
         self.assertIn("shell", prompts[0])
         self.assertIn("exit_code=7", prompts[0])
         self.assertIn("boom output", prompts[0])
+        self.assertIn("successful_action", prompts[0])
+        self.assertIn("printf DONE > output.txt", prompts[0])
         self.assertEqual(report["outcomes"][0]["outcome"], "fail")
         self.assertEqual(report["outcomes"][0]["source"], "judge")
+        self.assertTrue(report["judge"])
+        self.assertEqual(
+            report["judge_verdict"],
+            {
+                "task_succeeded": False,
+                "confidence": 0.9,
+                "failure_points": [
+                    {"skill": "plain", "evidence": [1], "legacy": False}
+                ],
+                "reason": "command failed",
+            },
+        )
+        self.assertEqual(report["evidence"][0]["kind"], "tool_error")
+        self.assertEqual(report["evidence"][1]["kind"], "successful_action")
+        self.assertIn("printf DONE > output.txt", report["evidence"][1]["text"])
         store = SkillSidecarStore(workspace / ".skill-outcome" / "sidecar.json")
         self.assertEqual(store.get("plain").recent_outcomes, [False])
 
@@ -1041,6 +1078,23 @@ class HookEntrypointTests(unittest.TestCase):
             self.assertEqual(report["used_skills"], ["probe-skill"])
             store = SkillSidecarStore(workspace / ".skill-outcome" / "sidecar.json")
             self.assertEqual(store.get("probe-skill").use_count, 1)
+
+    def test_unreadable_transcript_has_distinct_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "ws"
+            workspace.mkdir()
+            report = process_payload(
+                {
+                    "session_id": "sess",
+                    "turn_id": "missing-transcript",
+                    "transcript_path": str(workspace / "missing.jsonl"),
+                    "cwd": str(workspace),
+                },
+                plugin_data=Path(tmp) / "pd",
+            )
+            self.assertEqual(report["status"], "missing_transcript")
+            self.assertIn("could not read transcript", report["transcript_error"])
+            self.assertEqual(report["used_skills"], [])
 
 
 if __name__ == "__main__":

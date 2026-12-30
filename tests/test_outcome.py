@@ -14,6 +14,7 @@ from skill_outcome.models import (
     JudgeVerdict,
     Provenance,
     Skill,
+    SuccessfulAction,
     ToolError,
     VerifyResult,
     VerifyStatus,
@@ -23,6 +24,7 @@ from skill_outcome.outcome import (
     JudgeParseError,
     OutcomeConfig,
     build_evidence_catalog,
+    build_judge_prompt,
     extract_balanced_objects,
     finalize_turn,
     parse_judge_verdict,
@@ -129,7 +131,7 @@ class CitationValidationTests(unittest.TestCase):
         self.assertFalse(d.accepted)
         self.assertTrue(d.rejected)
         self.assertIsNone(d.outcome)
-        self.assertIn("PASS", d.reason)
+        self.assertIn("successful evidence", d.reason)
 
     def test_other_skills_fail_rejected(self) -> None:
         d = validate_citation(
@@ -168,15 +170,17 @@ class CitationValidationTests(unittest.TestCase):
         self.assertTrue(d.accepted)
         self.assertIs(d.outcome, False)
 
-    def test_legacy_bare_name_is_gated(self) -> None:
+    def test_legacy_bare_name_is_rejected_even_at_high_confidence(self) -> None:
         high = validate_citation(
             FailureCitation("a", (), legacy=True),
             used_skills={"a"},
             catalog=self.catalog,
             confidence=0.9,
         )
-        self.assertTrue(high.accepted)
-        self.assertIs(high.outcome, False)
+        self.assertFalse(high.accepted)
+        self.assertTrue(high.rejected)
+        self.assertIsNone(high.outcome)
+        self.assertIn("evidence IDs are required", high.reason)
         low = validate_citation(
             FailureCitation("a", (), legacy=True),
             used_skills={"a"},
@@ -184,7 +188,39 @@ class CitationValidationTests(unittest.TestCase):
             confidence=0.4,
         )
         self.assertFalse(low.accepted)
+        self.assertTrue(low.rejected)
         self.assertIsNone(low.outcome)
+
+    def test_empty_evidence_is_rejected_and_successful_actions_are_positive_evidence(self) -> None:
+        catalog = build_evidence_catalog(
+            successful_actions=[SuccessfulAction("shell", "created notes/summary.md")]
+        )
+        empty = validate_citation(
+            FailureCitation("a", ()),
+            used_skills={"a"},
+            catalog=catalog,
+            confidence=0.99,
+        )
+        self.assertFalse(empty.accepted)
+        self.assertTrue(empty.rejected)
+        positive = validate_citation(
+            FailureCitation("a", (1,)),
+            used_skills={"a"},
+            catalog=catalog,
+            confidence=0.99,
+        )
+        self.assertFalse(positive.accepted)
+        self.assertTrue(positive.rejected)
+        self.assertIn("successful evidence", positive.reason)
+
+    def test_judge_prompt_explains_absence_of_evidence_is_not_failure(self) -> None:
+        prompt = build_judge_prompt(
+            task_summary="the file was created",
+            used_skills=["a"],
+            catalog=build_evidence_catalog(),
+        )
+        self.assertIn("Lack of positive evidence alone is not evidence of failure", prompt)
+        self.assertIn("A failure citation without evidence IDs is invalid", prompt)
 
     def test_unused_skill_is_ignored(self) -> None:
         d = validate_citation(
@@ -320,6 +356,24 @@ class FinalizeTurnTests(unittest.TestCase):
         self.assertIs(result.outcomes[0].outcome, False)
         self.assertEqual(result.outcomes[0].source, "judge")
         self.assertEqual(self.store.get("a").recent_outcomes, [False])
+
+    def test_clean_success_with_empty_catalog_cannot_be_failed_by_uncited_blame(self) -> None:
+        result = finalize_turn(
+            self.store,
+            self.skills,
+            ["a"],
+            verifier_results=[],
+            evaluator=lambda _p: {
+                "task_succeeded": False,
+                "confidence": 0.99,
+                "failure_points": [{"skill": "a", "evidence": []}],
+                "reason": "there is no proof the work exists",
+            },
+            config=OutcomeConfig(run="always"),
+        )
+        self.assertEqual(result.outcomes, ())
+        self.assertIsNone(self.store.get("a"))
+        self.assertTrue(any("evidence IDs are required" in note for note in result.notes))
 
     def test_fabricated_citation_records_nothing_and_preserves_reason(self) -> None:
         result = finalize_turn(

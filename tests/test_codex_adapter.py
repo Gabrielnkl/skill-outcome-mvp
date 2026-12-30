@@ -57,6 +57,46 @@ class FixtureExtractionTests(unittest.TestCase):
         turn = self.extract("apply-patch-turn.jsonl")
         self.assertEqual(turn.failed_mutations, ())
         self.assertEqual(turn.tool_errors, ())
+        self.assertTrue(turn.successful_actions)
+        self.assertTrue(
+            any("foo.txt" in action.summary for action in turn.successful_actions)
+        )
+
+    def test_rg_skill_md_glob_does_not_count_workspace_directory_as_skill(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="skill-outcome-smoke-") as tmp:
+            root = Path(tmp)
+            path = root / "turn.jsonl"
+            turn_id = "turn-rg-glob"
+            entries = [
+                {"type": "session_meta", "payload": {"cwd": str(root)}},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn_id}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": turn_id,
+                        "item": {
+                            "type": "CommandExecution",
+                            "command": ["/usr/bin/bash", "-lc", "rg --files -g 'SKILL.md'"],
+                            "cwd": str(root),
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": str(root / "skills" / "demo" / "SKILL.md"),
+                        },
+                    },
+                },
+            ]
+            path.write_text(
+                "\n".join(json.dumps(item) for item in entries) + "\n",
+                encoding="utf-8",
+            )
+            turn = extract_turn(str(path), turn_id=turn_id, cwd=str(root))
+            self.assertEqual(turn.used_skill_names, ())
+
+    def test_missing_transcript_is_reported(self) -> None:
+        turn = extract_turn("/path/that/does/not/exist/rollout.jsonl")
+        self.assertIsNotNone(turn.transcript_error)
+        self.assertIn("could not read transcript", turn.transcript_error)
 
     def test_mcp_failure_is_structured(self) -> None:
         turn = self.extract("mcp-tool-turn.jsonl")
@@ -66,7 +106,34 @@ class FixtureExtractionTests(unittest.TestCase):
         self.assertEqual(error.message, "intentional probe failure")
 
     def test_plain_skill_read_detected_but_failed_wrong_path_is_an_error(self) -> None:
-        turn = self.extract("plugin-skill-read-turn.jsonl")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_dir = (
+                root
+                / ".codex"
+                / "plugins"
+                / "cache"
+                / "skill-outcome-probe"
+                / "skill-outcome-probe"
+                / "0.0.3"
+                / "skills"
+                / "probe-plugin-skill"
+            )
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: probe-plugin-skill\ndescription: probe\n---\n",
+                encoding="utf-8",
+            )
+            fixture = (FIXTURES / "plugin-skill-read-turn.jsonl").read_text(
+                encoding="utf-8"
+            )
+            fixture = fixture.replace(
+                "/home/tester/.codex/plugins/cache/skill-outcome-probe/skill-outcome-probe/0.0.3/skills/probe-plugin-skill/SKILL.md",
+                str(skill_dir / "SKILL.md"),
+            )
+            transcript_path = root / "plugin-read.jsonl"
+            transcript_path.write_text(fixture, encoding="utf-8")
+            turn = extract_turn(str(transcript_path), cwd=str(root))
         self.assertEqual(len(turn.used_skills), 1)
         skill = turn.used_skills[0]
         self.assertEqual(skill.name, "skill-outcome-probe:probe-plugin-skill")

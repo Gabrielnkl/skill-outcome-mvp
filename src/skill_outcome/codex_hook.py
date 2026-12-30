@@ -579,6 +579,7 @@ def _result_to_dict(
     *,
     cwd: str,
 ) -> dict[str, Any]:
+    verdict = result.judge_verdict
     return {
         "status": "ok",
         "turn_id": turn.turn_id,
@@ -587,12 +588,39 @@ def _result_to_dict(
         "used_skills": list(turn.used_skill_names),
         "tool_error_count": len(turn.tool_errors),
         "failed_mutation_count": len(turn.failed_mutations),
+        "evidence": [
+            {
+                "id": item.id,
+                "kind": item.kind.value,
+                "subject": item.subject,
+                "text": item.text[:500],
+                "success": item.success,
+            }
+            for item in result.evidence[:100]
+        ],
         "outcomes": [_outcome_to_dict(item) for item in result.outcomes],
         "verifier_results": [
             {"skill": vr.skill, "status": vr.status.value, "reason": vr.reason}
             for vr in result.verifier_results
         ],
-        "judge": result.judge_verdict is not None,
+        "judge": verdict is not None,
+        "judge_verdict": (
+            {
+                "task_succeeded": verdict.task_succeeded,
+                "confidence": verdict.confidence,
+                "failure_points": [
+                    {
+                        "skill": citation.skill,
+                        "evidence": list(citation.evidence),
+                        "legacy": citation.legacy,
+                    }
+                    for citation in verdict.failure_points
+                ],
+                "reason": verdict.reason[:2000],
+            }
+            if verdict is not None
+            else None
+        ),
         "notes": list(result.notes),
     }
 
@@ -655,6 +683,17 @@ def process_payload(
                     "failed_mutation_count": len(turn.failed_mutations),
                 }
             )
+            if turn.transcript_error:
+                report["status"] = "missing_transcript"
+                report["transcript_error"] = turn.transcript_error
+                if not _finalize_claim(marker, owner, report):
+                    return {
+                        "status": "claim_lost",
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                    }
+                _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
+                return report
             if not turn.used_skill_names:
                 report["status"] = "no_skills"
                 if not _finalize_claim(marker, owner, report):
@@ -691,6 +730,7 @@ def process_payload(
                 turn.used_skill_names,
                 tool_errors=list(turn.tool_errors),
                 failed_mutations=list(turn.failed_mutations),
+                successful_actions=list(turn.successful_actions),
                 evaluator=active_evaluator,
                 config=OutcomeConfig(
                     confidence_threshold=config.confidence_threshold,

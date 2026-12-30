@@ -14,6 +14,7 @@ from .models import (
     JudgeVerdict,
     Skill,
     SkillOutcome,
+    SuccessfulAction,
     ToolError,
     TurnOutcomeResult,
     VerifyResult,
@@ -168,6 +169,7 @@ def build_evidence_catalog(
     verifier_results: list[VerifyResult] | tuple[VerifyResult, ...] = (),
     tool_errors: list[ToolError] | tuple[ToolError, ...] = (),
     failed_mutations: list[FileMutation] | tuple[FileMutation, ...] = (),
+    successful_actions: list[SuccessfulAction] | tuple[SuccessfulAction, ...] = (),
 ) -> EvidenceCatalog:
     catalog = EvidenceCatalog()
     for result in verifier_results:
@@ -185,6 +187,13 @@ def build_evidence_catalog(
         catalog.add(EvidenceKind.TOOL_ERROR, err.tool, err.message, success=False)
     for mutation in failed_mutations:
         catalog.add(EvidenceKind.FILE_MUTATION, mutation.path, mutation.error, success=False)
+    for action in successful_actions:
+        catalog.add(
+            EvidenceKind.SUCCESSFUL_ACTION,
+            action.tool,
+            action.summary,
+            success=True,
+        )
     return catalog
 
 
@@ -201,8 +210,11 @@ def build_judge_prompt(
         "Answer with one JSON object and nothing else:\n"
         '{"task_succeeded": bool, "confidence": 0..1, "failure_points": '
         '[{"skill": "<name>", "evidence": [<catalog id>, ...]}], "reason": "..."}\n'
-        "Only blame a skill listed as used; cite evidence IDs from the catalog. "
-        "Do not cite PASS results or another skill's verifier FAIL.\n\n"
+        "Only blame a skill listed as used; cite one or more evidence IDs from the catalog. "
+        "A failure citation without evidence IDs is invalid. Cite only evidence that "
+        "shows a concrete failure; do not cite successful actions or PASS results, "
+        "and do not cite another skill's verifier FAIL. If there is no failure evidence, "
+        "do not blame a skill. Lack of positive evidence alone is not evidence of failure.\n\n"
         "Recording rules:\n"
         f"- Mechanical verifier PASS/FAIL results are always recorded; a "
         "mechanical FAIL forecloses judge blame.\n"
@@ -256,13 +268,12 @@ def validate_citation(
     base_reason = judge_reason or f"judge blamed {skill}"
 
     if citation.legacy or not citation.evidence:
-        if confidence >= threshold:
-            return CitationDecision(skill, True, False, base_reason)
         return CitationDecision(
             skill,
             False,
             None,
-            f"{base_reason} [low confidence {confidence:.2f} < {threshold:.2f}; not recorded]",
+            f"{base_reason} [rejected citation: evidence IDs are required]",
+            rejected=True,
         )
 
     items: list[EvidenceItem] = []
@@ -283,15 +294,15 @@ def validate_citation(
             rejected=True,
         )
 
-    verifier_items = [item for item in items if item.kind == EvidenceKind.VERIFIER]
-    if any(item.success is True for item in verifier_items):
+    if any(item.success is True for item in items):
         return CitationDecision(
             skill,
             False,
             None,
-            f"{base_reason} [rejected citation: cites a PASS result]",
+            f"{base_reason} [rejected citation: cites successful evidence]",
             rejected=True,
         )
+    verifier_items = [item for item in items if item.kind == EvidenceKind.VERIFIER]
     other_fails = [
         item
         for item in verifier_items
@@ -365,6 +376,7 @@ def finalize_turn(
     verifier_results: list[VerifyResult] | None = None,
     tool_errors: list[ToolError] | tuple[ToolError, ...] = (),
     failed_mutations: list[FileMutation] | tuple[FileMutation, ...] = (),
+    successful_actions: list[SuccessfulAction] | tuple[SuccessfulAction, ...] = (),
     evaluator: Evaluator | None = None,
     config: OutcomeConfig | None = None,
     task_summary: str = "",
@@ -388,7 +400,9 @@ def finalize_turn(
     verifier_results = list(verifier_results)
     result.verifier_results = tuple(verifier_results)
 
-    catalog = build_evidence_catalog(verifier_results, tool_errors, failed_mutations)
+    catalog = build_evidence_catalog(
+        verifier_results, tool_errors, failed_mutations, successful_actions
+    )
     result.evidence = catalog.items
 
     mechanical: dict[str, SkillOutcome] = {}
