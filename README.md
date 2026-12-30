@@ -10,7 +10,7 @@ This repo is a clean-room, self-contained Python implementation of the PR's core
 
 | Layer | Module | What it does |
 |---|---|---|
-| **Sidecar telemetry** | `skill_outcome/sidecar.py` | Bounded 20-sample outcome window (`True` pass, `False` fail, `None` neutral), aligned reasons, `failure_rate()`, `needs_review` flag (on at ≥50% failures with ≥4 samples, off on recovery, cleared on archive), file-locked and atomically replaced JSON shared safely across processes. |
+| **Sidecar telemetry** | `skill_outcome/sidecar.py` | Bounded 20-sample outcome window (`True` pass, `False` fail, `None` neutral), aligned reasons, `failure_rate()`, `needs_review` flag (on at ≥50% failures with ≥4 samples, off on recovery, cleared on archive), per-turn ID deduplication for usage and outcomes (bounded to the most recent 256 turn IDs per skill), file-locked and atomically replaced JSON shared safely across processes. |
 | **Per-turn attribution** | `skill_outcome/turn_context.py` | Immutable `ContextVar` accumulator armed at turn start, written through the single `bump_use()` chokepoint, disarmed at turn end. Child contexts/subagents cannot pollute the parent turn. |
 | **Opt-in verifiers** | `skill_outcome/verify.py` | `SKILL.md` declares `metadata.hermes.verify` (`run`, `applicability_check`, `timeout_seconds`). Runs strict-JSON verifier subprocesses with a shared turn budget, bounded output capture (64 KiB per stream by default with a truncation note in the reason), and process-group kill on timeout. Non-zero applicability probe → `SKIP` (recorded as nothing). |
 | **Trust boundary** | `skill_outcome/verify.py`, `skill_outcome/trust.py` | Declaring a verifier is not consent. Provenance comes from trusted discovery context (user-managed trust file and known local roots), never from `SKILL.md` metadata. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
@@ -54,13 +54,16 @@ the workspace gained a `use_count` (or run `skill-outcome --root <workspace> lis
   `heartbeat_at` periodically, so a long-running live worker is never reclaimed
   merely because processing outlived `claim_stale_seconds`. Telemetry writes
   (usage and outcomes) re-check ownership under the claim lock before each
-  side effect, and a worker only finalizes (atomic replace) or removes the claim
-  if it still owns it. Duplicate `Stop` events see the live or completed claim
-  and return `duplicate` without recording again; if a worker crashes mid-turn,
-  the OS releases its liveness lock and a later worker reclaims the claim once
-  its heartbeat is older than `claim_stale_seconds` (default 300s, configurable
-  in `.skill-outcome/config.json` or `SKILL_OUTCOME_CLAIM_STALE_SECONDS`).
-  Legacy `in_progress` markers without timestamps are treated as stale.
+  side effect and persist the turn ID in the sidecar, so replaying a turn after
+  a crash skips already-applied usage and outcome writes instead of inflating
+  counts or adding duplicate samples. A worker only finalizes (atomic replace)
+  or removes the claim if it still owns it. Duplicate `Stop` events see the live
+  or completed claim and return `duplicate` without recording again; if a
+  worker crashes mid-turn, the OS releases its liveness lock and a later worker
+  reclaims the claim once its heartbeat is older than `claim_stale_seconds`
+  (default 300s, configurable in `.skill-outcome/config.json` or
+  `SKILL_OUTCOME_CLAIM_STALE_SECONDS`). Legacy `in_progress` markers without
+  timestamps are treated as stale.
 - **Verifier working directory and output:** in the Codex hook, verifiers and
   applicability checks run with the **workspace cwd** and with `SKILL_DIR`
   pointing at the skill directory, so a skill shipped outside the workspace can
@@ -108,10 +111,11 @@ Plugin runtime files live under `${PLUGIN_DATA}` (normally
 (owner-tagged claims/completions plus per-turn `.lock` and `.alive` files),
 `turns.jsonl`,
 `errors.jsonl`, and temporary judge runs. The project owns
-`<cwd>/.skill-outcome/sidecar.json`, which is file-locked and atomically replaced
-so concurrent hook workers and the CLI can share it. Claim completion writes are
-atomic and owner-checked; a crashed worker's claim is reclaimed only after the
-configured stale threshold.
+`<cwd>/.skill-outcome/sidecar.json`, which is file-locked, atomically replaced,
+and stores bounded per-skill turn IDs so concurrent hook workers, crash replay,
+and the CLI can share it idempotently. Claim completion writes are atomic and
+owner-checked; a crashed worker's claim is reclaimed only after the configured
+stale threshold.
 
 ### Editing the plugin bundle
 

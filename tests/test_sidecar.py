@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from skill_outcome.models import SkillState
 from skill_outcome.sidecar import (
+    APPLIED_TURN_WINDOW,
     OUTCOME_MIN_SAMPLES,
     OUTCOME_WINDOW,
     SkillSidecarStore,
@@ -115,6 +116,46 @@ class SidecarTests(unittest.TestCase):
     def test_rejects_non_bool_outcome(self) -> None:
         with self.assertRaises(TypeError):
             self.store.record_outcome("a", "pass")  # type: ignore[arg-type]
+
+    def test_turn_id_deduplicates_use_and_outcome_across_reloads(self) -> None:
+        self.assertTrue(self.store.record_use("a", turn_id="turn-1"))
+        self.assertFalse(self.store.record_use("a", turn_id="turn-1"))
+        self.assertEqual(self.store.get("a").use_count, 1)
+
+        self.store.record_outcome("a", False, "first", turn_id="turn-1")
+        self.store.record_outcome("a", True, "replayed", turn_id="turn-1")
+        rec = self.store.get("a")
+        self.assertEqual(rec.recent_outcomes, [False])
+        self.assertEqual(rec.recent_outcome_reasons, ["first"])
+
+        # Replay through a fresh store after reload remains idempotent.
+        reloaded = SkillSidecarStore(self.store.path)
+        self.assertFalse(reloaded.record_use("a", turn_id="turn-1"))
+        reloaded.record_outcome("a", True, "replayed", turn_id="turn-1")
+        rec = reloaded.get("a")
+        self.assertEqual(rec.use_count, 1)
+        self.assertEqual(rec.recent_outcomes, [False])
+        self.assertEqual(rec.applied_use_turns, ["turn-1"])
+        self.assertEqual(rec.applied_outcome_turns, ["turn-1"])
+
+        # A new turn still records normally and turn keys are per skill.
+        self.assertTrue(reloaded.record_use("a", turn_id="turn-2"))
+        self.assertTrue(reloaded.record_use("b", turn_id="turn-1"))
+        reloaded.record_outcome("a", True, "second", turn_id="turn-2")
+        rec = reloaded.get("a")
+        self.assertEqual(rec.use_count, 2)
+        self.assertEqual(rec.recent_outcomes, [False, True])
+        self.assertEqual(reloaded.get("b").use_count, 1)
+
+    def test_applied_turn_keys_are_bounded(self) -> None:
+        for i in range(APPLIED_TURN_WINDOW + 5):
+            self.store.record_use("a", turn_id=f"turn-{i}")
+        rec = self.store.get("a")
+        self.assertEqual(len(rec.applied_use_turns), APPLIED_TURN_WINDOW)
+        self.assertEqual(rec.applied_use_turns[0], "turn-5")
+        self.assertEqual(rec.applied_use_turns[-1], f"turn-{APPLIED_TURN_WINDOW + 4}")
+        # Evicted keys are no longer deduplicated.
+        self.assertTrue(self.store.record_use("a", turn_id="turn-0"))
 
     def test_concurrent_processes_do_not_lose_updates(self) -> None:
         if "fork" not in multiprocessing.get_all_start_methods():

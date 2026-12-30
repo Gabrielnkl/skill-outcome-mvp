@@ -52,6 +52,20 @@ def _long_running_worker(payload: dict, plugin_data: str, queue) -> None:
     except Exception as exc:  # pragma: no cover - surfaced through queue
         queue.put(f"error: {type(exc).__name__}: {exc}")
 
+
+def _crash_before_finalize(payload: dict, plugin_data: str) -> None:
+    import skill_outcome.codex_hook as hook
+
+    def die(marker, owner, report):
+        os._exit(42)
+
+    hook._finalize_claim = die
+    hook.process_payload(
+        payload,
+        plugin_data=Path(plugin_data),
+        claim_stale_seconds=30.0,
+    )
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "codex"
 
 
@@ -568,6 +582,49 @@ class ClaimRecoveryTests(unittest.TestCase):
         again = process_payload(self.payload, plugin_data=self.plugin_data)
         self.assertEqual(again["status"], "duplicate")
         self.assertEqual(store.get("demo").use_count, 1)
+
+    def test_recovered_turn_does_not_replay_sidecar_writes(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method unavailable")
+        ctx = multiprocessing.get_context("fork")
+        worker = ctx.Process(
+            target=_crash_before_finalize,
+            args=(self.payload, str(self.plugin_data)),
+        )
+        worker.start()
+        worker.join(timeout=15)
+        self.assertEqual(worker.exitcode, 42)
+
+        marker = self.plugin_data / "processed" / "sess-1-turn-crash.json"
+        crashed_claim = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(crashed_claim["status"], "in_progress")
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        # The crashed worker already wrote usage and outcome before dying.
+        self.assertEqual(store.get("demo").use_count, 1)
+        self.assertEqual(store.get("demo").recent_outcomes, [True])
+        self.assertEqual(store.get("demo").applied_use_turns, ["turn-crash"])
+        self.assertEqual(store.get("demo").applied_outcome_turns, ["turn-crash"])
+
+        time.sleep(0.01)
+        report = process_payload(
+            self.payload,
+            plugin_data=self.plugin_data,
+            claim_stale_seconds=0.0,
+        )
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["outcomes"][0]["outcome"], "pass")
+        reloaded = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        rec = reloaded.get("demo")
+        self.assertEqual(rec.use_count, 1)
+        self.assertEqual(rec.recent_outcomes, [True])
+        done = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(done["status"], "ok")
+
+        # Duplicate Stop after completion still does nothing.
+        again = process_payload(self.payload, plugin_data=self.plugin_data)
+        self.assertEqual(again["status"], "duplicate")
+        self.assertEqual(reloaded.get("demo").use_count, 1)
+        self.assertEqual(reloaded.get("demo").recent_outcomes, [True])
 
     def test_live_worker_claim_blocks_duplicate_worker(self) -> None:
         _, owner = _claim_turn(

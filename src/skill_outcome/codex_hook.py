@@ -461,12 +461,24 @@ class _ClaimHeartbeat:
 
 
 class _OwnedSidecarStore:
-    """Proxy that verifies claim ownership immediately before each side effect."""
+    """Proxy that verifies claim ownership immediately before each side effect.
 
-    def __init__(self, store: SkillSidecarStore, marker: Path, owner: str) -> None:
+    It also stamps each write with the turn ID so crash recovery can replay the
+    turn without duplicating usage counts or outcome samples.
+    """
+
+    def __init__(
+        self,
+        store: SkillSidecarStore,
+        marker: Path,
+        owner: str,
+        *,
+        turn_id: str | None = None,
+    ) -> None:
         self._store = store
         self._marker = Path(marker)
         self._owner = owner
+        self._turn_id = turn_id
 
     def _run_owned(self, action: Callable[[], Any]) -> Any:
         with _claim_file_lock(self._marker):
@@ -479,12 +491,23 @@ class _OwnedSidecarStore:
                 raise _ClaimLostError("turn claim lost before side effect")
             return action()
 
-    def record_use(self, skill: str, *args: Any, **kwargs: Any) -> None:
-        self._run_owned(lambda: self._store.record_use(skill, *args, **kwargs))
+    def _with_turn_id(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        if self._turn_id is not None:
+            kwargs.setdefault("turn_id", self._turn_id)
+        return kwargs
+
+    def record_use(self, skill: str, *args: Any, **kwargs: Any) -> bool:
+        return self._run_owned(
+            lambda: self._store.record_use(
+                skill, *args, **self._with_turn_id(kwargs)
+            )
+        )
 
     def record_outcome(self, skill: str, *args: Any, **kwargs: Any) -> Any:
         return self._run_owned(
-            lambda: self._store.record_outcome(skill, *args, **kwargs)
+            lambda: self._store.record_outcome(
+                skill, *args, **self._with_turn_id(kwargs)
+            )
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -634,7 +657,12 @@ def process_payload(
             store = SkillSidecarStore(
                 Path(workspace) / ".skill-outcome" / "sidecar.json"
             )
-            owned_store = _OwnedSidecarStore(store, marker, owner)
+            owned_store = _OwnedSidecarStore(
+                store,
+                marker,
+                owner,
+                turn_id=turn.turn_id or turn_id,
+            )
             for name in turn.used_skill_names:
                 owned_store.record_use(name)
             skills = load_skills_for_turn(turn, workspace)

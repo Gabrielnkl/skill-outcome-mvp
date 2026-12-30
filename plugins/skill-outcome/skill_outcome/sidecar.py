@@ -22,6 +22,7 @@ from .models import SkillState
 OUTCOME_WINDOW = 20
 OUTCOME_MIN_SAMPLES = 4
 NEEDS_REVIEW_FAILURE_RATE = 0.5
+APPLIED_TURN_WINDOW = 256
 SIDECAR_VERSION = 1
 
 
@@ -40,6 +41,8 @@ class SidecarRecord:
     recent_outcome_reasons: list[str] = field(default_factory=list)
     needs_review: bool = False
     needs_review_since: str | None = None
+    applied_use_turns: list[str] = field(default_factory=list)
+    applied_outcome_turns: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +54,8 @@ class SidecarRecord:
             "recent_outcome_reasons": self.recent_outcome_reasons,
             "needs_review": self.needs_review,
             "needs_review_since": self.needs_review_since,
+            "applied_use_turns": self.applied_use_turns,
+            "applied_outcome_turns": self.applied_outcome_turns,
         }
 
     @classmethod
@@ -65,6 +70,18 @@ class SidecarRecord:
             reasons = [""] * (len(outcomes) - len(reasons)) + reasons
         elif len(reasons) > len(outcomes):
             reasons = reasons[-len(outcomes) :] if outcomes else []
+        raw_use_turns = data.get("applied_use_turns") or []
+        raw_outcome_turns = data.get("applied_outcome_turns") or []
+        use_turns = (
+            [item for item in raw_use_turns if isinstance(item, str)]
+            if isinstance(raw_use_turns, list)
+            else []
+        )[-APPLIED_TURN_WINDOW:]
+        outcome_turns = (
+            [item for item in raw_outcome_turns if isinstance(item, str)]
+            if isinstance(raw_outcome_turns, list)
+            else []
+        )[-APPLIED_TURN_WINDOW:]
         return cls(
             skill=skill,
             state=state,
@@ -75,6 +92,8 @@ class SidecarRecord:
             recent_outcome_reasons=reasons,
             needs_review=bool(data.get("needs_review") or False),
             needs_review_since=data.get("needs_review_since"),
+            applied_use_turns=use_turns,
+            applied_outcome_turns=outcome_turns,
         )
 
 
@@ -180,13 +199,43 @@ class SkillSidecarStore:
             return [self._records[name] for name in sorted(self._records)]
 
     # ------------------------------------------------------------- usage
-    def record_use(self, skill: str, *, now: str | None = None) -> None:
+    @staticmethod
+    def _turn_key(turn_id: str | None) -> str | None:
+        if turn_id is None:
+            return None
+        key = str(turn_id).strip()
+        return key or None
+
+    @staticmethod
+    def _remember_turn(turns: list[str], key: str) -> None:
+        turns.append(key)
+        if len(turns) > APPLIED_TURN_WINDOW:
+            del turns[:-APPLIED_TURN_WINDOW]
+
+    def record_use(
+        self,
+        skill: str,
+        *,
+        now: str | None = None,
+        turn_id: str | None = None,
+    ) -> bool:
+        """Record one skill use, deduplicated per ``turn_id`` when given.
+
+        Returns True when the use was applied and False when a replay of the
+        same turn was skipped.
+        """
+        key = self._turn_key(turn_id)
         with self._lock, self._file_lock(exclusive=True):
             self._sync_locked()
             rec = self._record_locked(skill)
+            if key is not None and key in rec.applied_use_turns:
+                return False
+            if key is not None:
+                self._remember_turn(rec.applied_use_turns, key)
             rec.use_count += 1
             rec.last_used_at = now or _utc_now()
             self._save_locked()
+            return True
 
     def record_outcome(
         self,
@@ -195,17 +244,25 @@ class SkillSidecarStore:
         reason: str = "",
         *,
         now: str | None = None,
+        turn_id: str | None = None,
     ) -> SidecarRecord:
         """Record True (PASS), False (FAIL), or None (NEUTRAL).
 
         Neutrals are real window samples: they slide old failures out so recovery
-        works, but they are never counted as passes or failures.
+        works, but they are never counted as passes or failures. When ``turn_id``
+        is given, replays of the same turn return the record without appending a
+        duplicate sample.
         """
         if outcome is not None and not isinstance(outcome, bool):
             raise TypeError("outcome must be True, False, or None")
+        key = self._turn_key(turn_id)
         with self._lock, self._file_lock(exclusive=True):
             self._sync_locked()
             rec = self._record_locked(skill)
+            if key is not None and key in rec.applied_outcome_turns:
+                return rec
+            if key is not None:
+                self._remember_turn(rec.applied_outcome_turns, key)
             rec.recent_outcomes.append(outcome)
             rec.recent_outcome_reasons.append(reason or "")
             if len(rec.recent_outcomes) > OUTCOME_WINDOW:
