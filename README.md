@@ -10,9 +10,9 @@ This repo is a clean-room, self-contained Python implementation of the PR's core
 
 | Layer | Module | What it does |
 |---|---|---|
-| **Sidecar telemetry** | `skill_outcome/sidecar.py` | Bounded 20-sample outcome window (`True` pass, `False` fail, `None` neutral), aligned reasons, `failure_rate()`, `needs_review` flag (on at ≥50% failures with ≥4 samples, off on recovery, cleared on archive), atomic JSON persistence. |
+| **Sidecar telemetry** | `skill_outcome/sidecar.py` | Bounded 20-sample outcome window (`True` pass, `False` fail, `None` neutral), aligned reasons, `failure_rate()`, `needs_review` flag (on at ≥50% failures with ≥4 samples, off on recovery, cleared on archive), file-locked and atomically replaced JSON shared safely across processes. |
 | **Per-turn attribution** | `skill_outcome/turn_context.py` | Immutable `ContextVar` accumulator armed at turn start, written through the single `bump_use()` chokepoint, disarmed at turn end. Child contexts/subagents cannot pollute the parent turn. |
-| **Opt-in verifiers** | `skill_outcome/verify.py` | `SKILL.md` declares `metadata.hermes.verify` (`run`, `applicability_check`, `timeout_seconds`). Runs strict-JSON verifier subprocesses with a shared turn budget. Non-zero applicability probe → `SKIP` (recorded as nothing). |
+| **Opt-in verifiers** | `skill_outcome/verify.py` | `SKILL.md` declares `metadata.hermes.verify` (`run`, `applicability_check`, `timeout_seconds`). Runs strict-JSON verifier subprocesses with a shared turn budget, bounded output capture (64 KiB per stream by default with a truncation note in the reason), and process-group kill on timeout. Non-zero applicability probe → `SKIP` (recorded as nothing). |
 | **Trust boundary** | `skill_outcome/verify.py`, `skill_outcome/trust.py` | Declaring a verifier is not consent. Provenance comes from trusted discovery context (user-managed trust file and known local roots), never from `SKILL.md` metadata. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
 | **Outcome judge + citation gate** | `skill_outcome/outcome.py` | Balanced JSON extraction, numbered per-turn evidence catalog (verifier verdicts, tool errors, failed file mutations), mechanical validation of every blame citation, down-only attribution, eval failure never breaks the turn. |
 | **Curator reporting** | `skill_outcome/curator.py` | `needs_review` list, priority candidates (needs_review first, then failure rate), `no_signal=` and `recent_unknown=` diagnostics. |
@@ -48,11 +48,23 @@ the workspace gained a `use_count` (or run `skill-outcome --root <workspace> lis
   used skill, then calls `finalize_turn()` with tool errors and failed
   mutations. Mechanical verifiers run first; the optional judge is **off by
   default**.
-- **Verifier working directory:** in the Codex hook, verifiers and applicability
-  checks run with the **workspace cwd** and with `SKILL_DIR` pointing at the
-  skill directory, so a skill shipped outside the workspace can use
-  `run: python3 "$SKILL_DIR/verify.py"`. Verifier opt-in still comes from the
-  project sidecar (`skill-outcome verify <name>`).
+- **Recoverable claims:** a claim is `{status: "in_progress", owner, started_at,
+  claimed_at, ...}` guarded by a per-turn lock file. A worker only finalizes
+  (atomic replace) or removes the claim if it still owns it. Duplicate `Stop`
+  events see the live or completed claim and return `duplicate` without
+  recording again; if a worker crashes mid-turn, a later worker reclaims the
+  claim once it is older than `claim_stale_seconds` (default 300s, configurable
+  in `.skill-outcome/config.json` or `SKILL_OUTCOME_CLAIM_STALE_SECONDS`).
+  Legacy `in_progress` markers without timestamps are treated as stale.
+- **Verifier working directory and output:** in the Codex hook, verifiers and
+  applicability checks run with the **workspace cwd** and with `SKILL_DIR`
+  pointing at the skill directory, so a skill shipped outside the workspace can
+  use `run: python3 "$SKILL_DIR/verify.py"`. Verifier opt-in still comes from
+  the project sidecar (`skill-outcome verify <name>`). Verifier stdout/stderr
+  capture is bounded (64 KiB per stream by default); excessive output is
+  discarded and the reason includes a clear
+  `[stdout/stderr truncated at N bytes]` note. On timeout the verifier's whole
+  process group is killed so backgrounded children cannot outlive it.
 - **`Interrupt` hook:** removes any pending spool for the turn. Interrupted turns
   do not fire `Stop` and are intentionally not recorded (no outcome sample).
 - **Recursion guard:** judge subprocesses run with `SKILL_OUTCOME_INTERNAL=1`;
@@ -68,6 +80,7 @@ defaults):
   "confidence_threshold": 0.7,
   "run": "auto",
   "verify_budget_seconds": 60,
+  "claim_stale_seconds": 300,
   "judge": {
     "enabled": false,
     "command": [
@@ -86,10 +99,13 @@ temporary directory with `SKILL_OUTCOME_INTERNAL=1` set; the default command use
 `codex exec` in read-only sandbox mode.
 
 Plugin runtime files live under `${PLUGIN_DATA}` (normally
-`~/.codex/plugins/data/skill-outcome-skill-outcome/`): `pending/`, `processed/`,
-`turns.jsonl`, `errors.jsonl`, and temporary judge runs. The project owns
+`~/.codex/plugins/data/skill-outcome-skill-outcome/`): `pending/`, `processed/`
+(owner-tagged claims/completions plus per-turn `.lock` files), `turns.jsonl`,
+`errors.jsonl`, and temporary judge runs. The project owns
 `<cwd>/.skill-outcome/sidecar.json`, which is file-locked and atomically replaced
-so concurrent hook workers and the CLI can share it.
+so concurrent hook workers and the CLI can share it. Claim completion writes are
+atomic and owner-checked; a crashed worker's claim is reclaimed only after the
+configured stale threshold.
 
 ### Editing the plugin bundle
 

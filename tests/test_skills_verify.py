@@ -209,6 +209,42 @@ class VerifierTests(unittest.TestCase):
         time.sleep(1.0)
         self.assertFalse(marker.exists(), "background child survived the timeout")
 
+    def test_excessive_stdout_is_bounded_and_reports_truncation(self) -> None:
+        code = (
+            "import sys; sys.stdout.write('x' * 200000); "
+            "sys.stdout.write('{\"success\": true}')"
+        )
+        skill = self.make_skill(py_cmd(code))
+        res = run_verifier(skill, TurnVerifyBudget(5), max_output_bytes=1024)
+        self.assertEqual(res.status, VerifyStatus.FAIL)
+        self.assertIn("invalid verifier output", res.reason)
+        self.assertIn("stdout truncated at 1024 bytes", res.reason)
+        self.assertLess(len(res.reason), 600)
+
+    def test_excessive_stderr_is_bounded_even_on_pass(self) -> None:
+        code = (
+            "import json, sys; sys.stderr.write('e' * 200000); "
+            "print(json.dumps({'success': True, 'reason': 'checked'}))"
+        )
+        skill = self.make_skill(py_cmd(code))
+        res = run_verifier(skill, TurnVerifyBudget(5), max_output_bytes=1024)
+        self.assertEqual(res.status, VerifyStatus.PASS)
+        self.assertIn("checked", res.reason)
+        self.assertIn("stderr truncated at 1024 bytes", res.reason)
+        self.assertLess(len(res.reason), 600)
+
+    def test_excessive_applicability_output_reports_truncation(self) -> None:
+        code = "import sys; sys.stderr.write('e' * 200000); sys.exit(3)"
+        skill = self.make_skill(
+            py_cmd("import json;print(json.dumps({'success': True}))"),
+            applicability_check=py_cmd(code),
+        )
+        res = run_verifier(skill, TurnVerifyBudget(5), max_output_bytes=1024)
+        self.assertEqual(res.status, VerifyStatus.SKIP)
+        self.assertIn("applicability check exited 3", res.reason)
+        self.assertIn("stderr truncated at 1024 bytes", res.reason)
+        self.assertLess(len(res.reason), 600)
+
     def test_run_turn_verifiers_requires_optin_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SkillSidecarStore(Path(tmp) / "sidecar.json")

@@ -9,6 +9,7 @@ verifiers first, and optionally invokes a ``codex exec`` judge (off by default).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -17,9 +18,15 @@ import sys
 import tempfile
 import time
 import traceback
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from .codex_adapter import CodexTurn, extract_turn, load_skills_for_turn
 from .models import SkillOutcome, TurnOutcomeResult
@@ -29,6 +36,8 @@ from .verify import TurnVerifyBudget, _kill_process_group
 
 INTERNAL_ENV = "SKILL_OUTCOME_INTERNAL"
 WORKER_ENV = "SKILL_OUTCOME_WORKER"
+CLAIM_STALE_ENV = "SKILL_OUTCOME_CLAIM_STALE_SECONDS"
+DEFAULT_CLAIM_STALE_SECONDS = 300.0
 
 DEFAULT_JUDGE_COMMAND: tuple[str, ...] = (
     "codex",
@@ -55,6 +64,7 @@ class WorkspaceConfig:
     confidence_threshold: float = 0.7
     run: str = "auto"
     verify_budget_seconds: float = 60.0
+    claim_stale_seconds: float = DEFAULT_CLAIM_STALE_SECONDS
     judge_enabled: bool = False
     judge_command: tuple[str, ...] = DEFAULT_JUDGE_COMMAND
     judge_timeout_seconds: float = 120.0
@@ -95,10 +105,20 @@ def load_workspace_config(cwd: str | Path, *, env: dict[str, str] | None = None)
     env_override = environ.get("SKILL_OUTCOME_JUDGE")
     if env_override is not None:
         judge_enabled = env_override.strip().lower() in ("1", "true", "yes", "on")
+    claim_stale = _float(
+        data.get("claim_stale_seconds"), DEFAULT_CLAIM_STALE_SECONDS
+    )
+    stale_override = environ.get(CLAIM_STALE_ENV)
+    if stale_override is not None:
+        try:
+            claim_stale = max(0.0, float(stale_override))
+        except ValueError:
+            pass
     return WorkspaceConfig(
         confidence_threshold=_float(data.get("confidence_threshold"), 0.7),
         run=str(run),
         verify_budget_seconds=_float(data.get("verify_budget_seconds"), 60.0),
+        claim_stale_seconds=claim_stale,
         judge_enabled=judge_enabled,
         judge_command=command,
         judge_timeout_seconds=_float(judge.get("timeout_seconds"), 120.0, minimum=0.1),
@@ -258,17 +278,123 @@ def handle_stop(
     return spool_path
 
 
-def _claim_turn(plugin_data: Path, session_id: str, turn_id: str) -> tuple[Path, bool]:
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _new_owner_id() -> str:
+    return f"{os.getpid()}-{uuid.uuid4().hex}"
+
+
+@contextlib.contextmanager
+def _claim_file_lock(marker: Path) -> Iterator[None]:
+    lock_path = marker.with_name(marker.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _claim_is_stale(claim: dict[str, Any], *, now: float, stale_after: float) -> bool:
+    for key in ("claimed_at", "started_at"):
+        raw = claim.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return (now - float(raw)) > stale_after
+        if isinstance(raw, str):
+            try:
+                return (now - float(raw)) > stale_after
+            except ValueError:
+                continue
+    # Legacy/corrupt in-progress claims without a usable timestamp are stale.
+    return True
+
+
+def _claim_turn(
+    plugin_data: Path,
+    session_id: str,
+    turn_id: str,
+    *,
+    stale_after: float = DEFAULT_CLAIM_STALE_SECONDS,
+    now: float | None = None,
+    owner: str | None = None,
+) -> tuple[Path, str | None]:
+    """Acquire or reclaim a turn claim.
+
+    Returns ``(marker_path, owner_id)`` on success, or ``(marker_path, None)``
+    when another live worker owns the turn or the turn already completed.
+    """
     name = f"{_safe_name(session_id)}-{_safe_name(turn_id)}"
     marker = Path(plugin_data) / "processed" / f"{name}.json"
     marker.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
-        return marker, False
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"status": "in_progress", "session_id": session_id, "turn_id": turn_id}, handle)
-    return marker, True
+    timestamp = time.time() if now is None else float(now)
+    owner_id = owner or _new_owner_id()
+    with _claim_file_lock(marker):
+        existing = _read_json_file(marker)
+        if existing is not None:
+            if existing.get("status") != "in_progress":
+                return marker, None
+            if not _claim_is_stale(existing, now=timestamp, stale_after=stale_after):
+                return marker, None
+        claim = {
+            "status": "in_progress",
+            "owner": owner_id,
+            "claimed_at": timestamp,
+            "started_at": timestamp,
+            "session_id": session_id,
+            "turn_id": turn_id,
+        }
+        _write_json_atomic(marker, claim)
+    return marker, owner_id
+
+
+def _finalize_claim(
+    marker: Path,
+    owner: str,
+    report: dict[str, Any],
+) -> bool:
+    """Write a completion report only if ``owner`` still holds the claim."""
+    marker = Path(marker)
+    with _claim_file_lock(marker):
+        existing = _read_json_file(marker)
+        if not isinstance(existing, dict):
+            return False
+        if existing.get("status") != "in_progress":
+            return False
+        if existing.get("owner") != owner:
+            return False
+        completed = dict(report)
+        completed["completed_at"] = time.time()
+        _write_json_atomic(marker, completed)
+        return True
+
+
+def _release_claim(marker: Path, owner: str) -> bool:
+    """Remove an in-progress claim only if ``owner`` still holds it."""
+    marker = Path(marker)
+    with _claim_file_lock(marker):
+        existing = _read_json_file(marker)
+        if existing is None:
+            return False
+        if existing.get("status") != "in_progress" or existing.get("owner") != owner:
+            return False
+        try:
+            marker.unlink()
+        except OSError:
+            return False
+        return True
 
 
 def _outcome_to_dict(outcome: SkillOutcome) -> dict[str, Any]:
@@ -312,6 +438,7 @@ def process_payload(
     cwd: str | None = None,
     evaluator: Callable[[str], Any] | None = None,
     judge_override: bool | None = None,
+    claim_stale_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Process one Stop payload synchronously (worker body; also test seam)."""
     data_dir = Path(plugin_data) if plugin_data is not None else default_plugin_data()
@@ -320,9 +447,20 @@ def process_payload(
     transcript_path = str(payload.get("transcript_path") or "")
     workspace = cwd or str(payload.get("cwd") or os.getcwd())
     last_message = str(payload.get("last_assistant_message") or "")
+    config = load_workspace_config(workspace)
+    stale_after = (
+        config.claim_stale_seconds
+        if claim_stale_seconds is None
+        else max(0.0, float(claim_stale_seconds))
+    )
 
-    marker, claimed = _claim_turn(data_dir, session_id, turn_id)
-    if not claimed:
+    marker, owner = _claim_turn(
+        data_dir,
+        session_id,
+        turn_id,
+        stale_after=stale_after,
+    )
+    if owner is None:
         return {"status": "duplicate", "turn_id": turn_id, "session_id": session_id}
 
     report: dict[str, Any] = {
@@ -348,7 +486,8 @@ def process_payload(
         )
         if not turn.used_skill_names:
             report["status"] = "no_skills"
-            _write_json_atomic(marker, report)
+            if not _finalize_claim(marker, owner, report):
+                return {"status": "claim_lost", "turn_id": turn_id, "session_id": session_id}
             _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
             return report
 
@@ -356,7 +495,6 @@ def process_payload(
         for name in turn.used_skill_names:
             store.record_use(name)
         skills = load_skills_for_turn(turn, workspace)
-        config = load_workspace_config(workspace)
         use_judge = config.judge_enabled if judge_override is None else judge_override
         active_evaluator = evaluator
         if active_evaluator is None and use_judge:
@@ -379,7 +517,8 @@ def process_payload(
             cwd=workspace,
         )
         report = _result_to_dict(turn, result, cwd=workspace)
-        _write_json_atomic(marker, report)
+        if not _finalize_claim(marker, owner, report):
+            return {"status": "claim_lost", "turn_id": turn_id, "session_id": session_id}
         _append_log(data_dir / "turns.jsonl", {**report, "ts": time.time()})
         return report
     except Exception as exc:
@@ -387,7 +526,8 @@ def process_payload(
         report["status"] = "error"
         report["error"] = f"{type(exc).__name__}: {exc}"
         try:
-            _write_json_atomic(marker, report)
+            if not _finalize_claim(marker, owner, report):
+                report["status"] = "claim_lost"
         except OSError:
             pass
         return report

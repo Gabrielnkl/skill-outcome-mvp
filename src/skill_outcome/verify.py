@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from .models import Provenance, Skill, VerifyResult, VerifyStatus
 from .sidecar import SkillSidecarStore
 
 DEFAULT_VERIFY_BUDGET_SECONDS = 60.0
+DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 
 ALWAYS_ELIGIBLE = {Provenance.AGENT_CREATED, Provenance.CURATOR_MANAGED}
 NEVER_ELIGIBLE = {
@@ -102,27 +104,115 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _run_shell(command: str, *, cwd: str | None, env: dict[str, str], timeout: float):
+@dataclass(frozen=True)
+class _ShellResult:
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    stdout_truncated: bool
+    stderr_truncated: bool
+    max_output_bytes: int
+
+    @property
+    def truncation_note(self) -> str:
+        parts: list[str] = []
+        if self.stdout_truncated:
+            parts.append(f"stdout truncated at {self.max_output_bytes} bytes")
+        if self.stderr_truncated:
+            parts.append(f"stderr truncated at {self.max_output_bytes} bytes")
+        return f"[{'; '.join(parts)}]" if parts else ""
+
+
+def _pump_stream(stream, limit: int, sink: dict) -> None:
+    """Read a pipe to EOF while retaining at most ``limit`` bytes."""
+    chunks: list[bytes] = []
+    remaining = limit
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if remaining > 0:
+                take = chunk[:remaining]
+                if take:
+                    chunks.append(take)
+                    remaining -= len(take)
+                if len(take) < len(chunk):
+                    truncated = True
+            else:
+                truncated = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        sink["data"] = b"".join(chunks)
+        sink["truncated"] = truncated
+
+
+def _run_shell(
+    command: str,
+    *,
+    cwd: str | None,
+    env: dict[str, str],
+    timeout: float,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> _ShellResult:
+    limit = max(1, int(max_output_bytes))
     proc = subprocess.Popen(
         command,
         shell=True,
         cwd=cwd or None,
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     )
+    stdout_sink: dict = {"data": b"", "truncated": False}
+    stderr_sink: dict = {"data": b"", "truncated": False}
+    readers = [
+        threading.Thread(
+            target=_pump_stream, args=(proc.stdout, limit, stdout_sink), daemon=True
+        ),
+        threading.Thread(
+            target=_pump_stream, args=(proc.stderr, limit, stderr_sink), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         _kill_process_group(proc)
         try:
-            proc.communicate(timeout=1.0)
+            proc.wait(timeout=1.0)
         except (subprocess.TimeoutExpired, OSError):
             pass
-        raise
-    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+    finally:
+        for reader in readers:
+            reader.join(timeout=1.0)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    stdout = stdout_sink.get("data", b"").decode("utf-8", errors="replace")
+    stderr = stderr_sink.get("data", b"").decode("utf-8", errors="replace")
+    return _ShellResult(
+        returncode=None if timed_out else proc.returncode,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=timed_out,
+        stdout_truncated=bool(stdout_sink.get("truncated")),
+        stderr_truncated=bool(stderr_sink.get("truncated")),
+        max_output_bytes=limit,
+    )
 
 
 def _parse_strict_verdict(stdout: str) -> tuple[bool, str] | None:
@@ -144,12 +234,15 @@ def run_verifier(
     budget: TurnVerifyBudget,
     *,
     cwd: str | None = None,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> VerifyResult:
     """Run one skill's verifier within the shared turn budget.
 
     - No declared verifier -> SKIP.
     - Non-zero / timed-out applicability probe -> SKIP (recorded as nothing).
     - Verifier pass/fail -> PASS/FAIL; malformed output or timeout -> FAIL.
+    - Captured stdout/stderr is bounded to ``max_output_bytes`` per stream;
+      truncation is noted in the recorded reason.
     """
     config = skill.verify
     if config is None:
@@ -169,15 +262,11 @@ def run_verifier(
         phase_started = time.monotonic()
         try:
             probe = _run_shell(
-                config.applicability_check, cwd=work_dir, env=env, timeout=probe_timeout
-            )
-        except subprocess.TimeoutExpired:
-            budget.consume(time.monotonic() - phase_started)
-            return VerifyResult(
-                skill.name,
-                VerifyStatus.SKIP,
-                f"applicability check timed out after {probe_timeout:.2f}s",
-                int((time.monotonic() - started) * 1000),
+                config.applicability_check,
+                cwd=work_dir,
+                env=env,
+                timeout=probe_timeout,
+                max_output_bytes=max_output_bytes,
             )
         except OSError as exc:
             budget.consume(time.monotonic() - phase_started)
@@ -188,11 +277,23 @@ def run_verifier(
                 int((time.monotonic() - started) * 1000),
             )
         budget.consume(time.monotonic() - phase_started)
+        if probe.timed_out:
+            reason = f"applicability check timed out after {probe_timeout:.2f}s"
+            if probe.truncation_note:
+                reason += f" {probe.truncation_note}"
+            return VerifyResult(
+                skill.name,
+                VerifyStatus.SKIP,
+                reason,
+                int((time.monotonic() - started) * 1000),
+            )
         if probe.returncode != 0:
             detail = (probe.stderr or probe.stdout or "").strip()
             reason = f"applicability check exited {probe.returncode}"
             if detail:
                 reason += f": {detail[:200]}"
+            if probe.truncation_note:
+                reason += f" {probe.truncation_note}"
             return VerifyResult(
                 skill.name, VerifyStatus.SKIP, reason, int((time.monotonic() - started) * 1000)
             )
@@ -208,14 +309,12 @@ def run_verifier(
     timeout = min(config.timeout_seconds, remaining)
     phase_started = time.monotonic()
     try:
-        proc = _run_shell(config.run, cwd=work_dir, env=env, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        budget.consume(time.monotonic() - phase_started)
-        return VerifyResult(
-            skill.name,
-            VerifyStatus.FAIL,
-            f"verifier timed out after {timeout:.2f}s",
-            int((time.monotonic() - started) * 1000),
+        proc = _run_shell(
+            config.run,
+            cwd=work_dir,
+            env=env,
+            timeout=timeout,
+            max_output_bytes=max_output_bytes,
         )
     except OSError as exc:
         budget.consume(time.monotonic() - phase_started)
@@ -228,12 +327,25 @@ def run_verifier(
 
     budget.consume(time.monotonic() - phase_started)
     elapsed = time.monotonic() - started
+    if proc.timed_out:
+        reason = f"verifier timed out after {timeout:.2f}s"
+        if proc.truncation_note:
+            reason += f" {proc.truncation_note}"
+        return VerifyResult(
+            skill.name,
+            VerifyStatus.FAIL,
+            reason,
+            int(elapsed * 1000),
+        )
+
     parsed = _parse_strict_verdict(proc.stdout)
     if parsed is None:
         detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
         reason = f"invalid verifier output (exit {proc.returncode})"
         if detail:
             reason += f": {detail[:200]}"
+        if proc.truncation_note:
+            reason += f" {proc.truncation_note}"
         return VerifyResult(skill.name, VerifyStatus.FAIL, reason, int(elapsed * 1000))
 
     success, reason = parsed
@@ -242,6 +354,8 @@ def run_verifier(
         reason = f"verifier exited {proc.returncode} despite reporting success" + (
             f": {reason}" if reason else ""
         )
+    if proc.truncation_note:
+        reason = f"{reason} {proc.truncation_note}".strip()
     return VerifyResult(
         skill.name,
         VerifyStatus.PASS if success else VerifyStatus.FAIL,
@@ -257,6 +371,7 @@ def run_turn_verifiers(
     *,
     budget: TurnVerifyBudget | None = None,
     cwd: str | None = None,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> tuple[list[VerifyResult], TurnVerifyBudget]:
     """Run opted-in verifiers for the skills this turn actually touched."""
     active_budget = budget or TurnVerifyBudget()
@@ -272,5 +387,12 @@ def run_turn_verifiers(
         if skill.verify is None:
             results.append(VerifyResult(name, VerifyStatus.SKIP, "no verifier declared"))
             continue
-        results.append(run_verifier(skill, active_budget, cwd=cwd))
+        results.append(
+            run_verifier(
+                skill,
+                active_budget,
+                cwd=cwd,
+                max_output_bytes=max_output_bytes,
+            )
+        )
     return results, active_budget

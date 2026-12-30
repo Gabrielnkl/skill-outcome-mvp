@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -13,6 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from skill_outcome.codex_hook import (
+    _claim_turn,
+    _finalize_claim,
+    _release_claim,
     handle_stop,
     load_workspace_config,
     main,
@@ -20,6 +25,18 @@ from skill_outcome.codex_hook import (
     process_payload,
 )
 from skill_outcome.sidecar import SkillSidecarStore
+
+
+def _concurrent_worker(payload: dict, plugin_data: str, queue) -> None:
+    try:
+        report = process_payload(
+            payload,
+            plugin_data=Path(plugin_data),
+            claim_stale_seconds=30.0,
+        )
+        queue.put(report["status"])
+    except Exception as exc:  # pragma: no cover - surfaced through queue
+        queue.put(f"error: {type(exc).__name__}: {exc}")
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "codex"
 
@@ -354,6 +371,7 @@ class WorkspaceConfigTests(unittest.TestCase):
                         "confidence_threshold": 0.85,
                         "run": "always",
                         "verify_budget_seconds": 12,
+                        "claim_stale_seconds": 42,
                         "judge": {
                             "enabled": False,
                             "command": ["my-judge", "--json"],
@@ -367,8 +385,245 @@ class WorkspaceConfigTests(unittest.TestCase):
             self.assertEqual(cfg.confidence_threshold, 0.85)
             self.assertEqual(cfg.run, "always")
             self.assertEqual(cfg.verify_budget_seconds, 12.0)
+            self.assertEqual(cfg.claim_stale_seconds, 42.0)
             self.assertEqual(cfg.judge_command, ("my-judge", "--json"))
             self.assertEqual(cfg.judge_timeout_seconds, 5.0)
+
+            cfg = load_workspace_config(
+                tmp, env={"SKILL_OUTCOME_CLAIM_STALE_SECONDS": "7.5"}
+            )
+            self.assertEqual(cfg.claim_stale_seconds, 7.5)
+
+
+class ClaimRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "workspace"
+        self.root.mkdir()
+        self.plugin_data = Path(self.tmp.name) / "plugin-data"
+        skill_dir = write_skill(
+            self.root,
+            "demo",
+            verify_run='python3 "$SKILL_DIR/verify.py"',
+        )
+        (skill_dir / "verify.py").write_text(
+            "import json, pathlib\n"
+            "print(json.dumps({'success': True, 'reason': 'ok'}))\n",
+            encoding="utf-8",
+        )
+        self.skill_md = skill_dir / "SKILL.md"
+        self.transcript = self.root / "t.jsonl"
+        write_transcript(
+            self.transcript,
+            "turn-crash",
+            skill_name="demo",
+            skill_path=str(self.skill_md),
+        )
+        self.payload = {
+            "session_id": "sess-1",
+            "turn_id": "turn-crash",
+            "transcript_path": str(self.transcript),
+            "cwd": str(self.root),
+            "hook_event_name": "Stop",
+        }
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        store.set_verify_optin("demo", True)
+
+    def test_claim_is_owner_and_start_time_and_only_owner_finalizes(self) -> None:
+        marker, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1000.0,
+            owner="owner-a",
+        )
+        self.assertEqual(owner, "owner-a")
+        claim = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(claim["status"], "in_progress")
+        self.assertEqual(claim["owner"], "owner-a")
+        self.assertEqual(claim["started_at"], 1000.0)
+        self.assertEqual(claim["claimed_at"], 1000.0)
+
+        self.assertFalse(_finalize_claim(marker, "owner-b", {"status": "ok"}))
+        self.assertFalse(_release_claim(marker, "owner-b"))
+        still = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(still["status"], "in_progress")
+        self.assertEqual(still["owner"], "owner-a")
+
+        self.assertTrue(_finalize_claim(marker, "owner-a", {"status": "ok"}))
+        done = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(done["status"], "ok")
+        self.assertIn("completed_at", done)
+        self.assertFalse(_release_claim(marker, "owner-a"))
+        self.assertFalse(_finalize_claim(marker, "owner-a", {"status": "error"}))
+        # Completed turns stay idempotent.
+        _, owner_again = _claim_turn(
+            self.plugin_data, "sess-1", "turn-crash", stale_after=0.0, now=2000.0
+        )
+        self.assertIsNone(owner_again)
+
+    def test_claim_reclaim_threshold(self) -> None:
+        marker, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1000.0,
+            owner="old-owner",
+        )
+        self.assertEqual(owner, "old-owner")
+        # Fresh claim is not reclaimable before the threshold.
+        _, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1005.0,
+        )
+        self.assertIsNone(owner)
+        # Older than the threshold is reclaimed by a new owner.
+        _, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1011.0,
+        )
+        self.assertIsNotNone(owner)
+        self.assertNotEqual(owner, "old-owner")
+        claim = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(claim["owner"], owner)
+        self.assertEqual(claim["started_at"], 1011.0)
+
+    def test_legacy_in_progress_claim_without_timestamp_is_reclaimed(self) -> None:
+        marker, _ = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1000.0,
+            owner="legacy",
+        )
+        marker.write_text(
+            json.dumps(
+                {
+                    "status": "in_progress",
+                    "session_id": "sess-1",
+                    "turn_id": "turn-crash",
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1001.0,
+        )
+        self.assertIsNotNone(owner)
+        self.assertNotEqual(owner, "legacy")
+
+    def test_crashed_worker_claim_is_reclaimed_and_processed(self) -> None:
+        # Simulate a worker that claimed the turn and then died mid-flight.
+        _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=10.0,
+            now=1000.0,
+            owner="dead-worker",
+        )
+        report = process_payload(
+            self.payload,
+            plugin_data=self.plugin_data,
+            claim_stale_seconds=5.0,
+        )
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["used_skills"], ["demo"])
+        self.assertEqual(report["outcomes"][0]["outcome"], "pass")
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(store.get("demo").use_count, 1)
+        marker = self.plugin_data / "processed" / "sess-1-turn-crash.json"
+        done = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(done["status"], "ok")
+        self.assertNotEqual(done.get("owner"), "dead-worker")
+        # A duplicate Stop after completion remains idempotent.
+        again = process_payload(self.payload, plugin_data=self.plugin_data)
+        self.assertEqual(again["status"], "duplicate")
+        self.assertEqual(store.get("demo").use_count, 1)
+
+    def test_live_worker_claim_blocks_duplicate_worker(self) -> None:
+        _, owner = _claim_turn(
+            self.plugin_data,
+            "sess-1",
+            "turn-crash",
+            stale_after=60.0,
+            owner="live-worker",
+        )
+        self.assertEqual(owner, "live-worker")
+        report = process_payload(
+            self.payload,
+            plugin_data=self.plugin_data,
+            claim_stale_seconds=60.0,
+        )
+        self.assertEqual(report["status"], "duplicate")
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(store.get("demo").use_count, 0)
+        marker = self.plugin_data / "processed" / "sess-1-turn-crash.json"
+        claim = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(claim["status"], "in_progress")
+        self.assertEqual(claim["owner"], "live-worker")
+
+    def test_concurrent_workers_process_one_turn_once(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method unavailable")
+        slow_skill = write_skill(
+            self.root,
+            "slow",
+            verify_run=(
+                "python3 -c \"import json, time; time.sleep(1.0); "
+                "print(json.dumps({'success': True, 'reason': 'ok'}))\""
+            ),
+        )
+        transcript = self.root / "slow.jsonl"
+        write_transcript(
+            transcript,
+            "turn-slow",
+            skill_name="slow",
+            skill_path=str(slow_skill / "SKILL.md"),
+        )
+        payload = {
+            "session_id": "sess-1",
+            "turn_id": "turn-slow",
+            "transcript_path": str(transcript),
+            "cwd": str(self.root),
+            "hook_event_name": "Stop",
+        }
+        store = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        store.set_verify_optin("slow", True)
+
+        ctx = multiprocessing.get_context("fork")
+        queue = ctx.Queue()
+        workers = [
+            ctx.Process(
+                target=_concurrent_worker,
+                args=(payload, str(self.plugin_data), queue),
+            )
+            for _ in range(3)
+        ]
+        for proc in workers:
+            proc.start()
+        statuses = [queue.get(timeout=15) for _ in workers]
+        for proc in workers:
+            proc.join(timeout=15)
+            self.assertEqual(proc.exitcode, 0)
+        self.assertEqual(sorted(statuses), ["duplicate", "duplicate", "ok"])
+        reloaded = SkillSidecarStore(self.root / ".skill-outcome" / "sidecar.json")
+        self.assertEqual(reloaded.get("slow").use_count, 1)
+        self.assertEqual(reloaded.get("slow").recent_outcomes, [True])
 
 
 class HookEntrypointTests(unittest.TestCase):
