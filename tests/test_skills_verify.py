@@ -3,6 +3,7 @@ from __future__ import annotations
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -182,6 +183,29 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(res.status, VerifyStatus.PASS)
         self.assertGreater(budget.spent_seconds, 0)
         self.assertLess(budget.remaining, 5)
+
+    def test_applicability_probe_time_is_not_counted_twice(self) -> None:
+        skill = self.make_skill(
+            py_cmd("import json;print(json.dumps({'success': True}))"),
+            applicability_check=py_cmd("import time;time.sleep(0.3)"),
+        )
+        budget = TurnVerifyBudget(5)
+        res = run_verifier(skill, budget)
+        self.assertEqual(res.status, VerifyStatus.PASS)
+        self.assertGreaterEqual(budget.spent_seconds, 0.25)
+        self.assertLess(budget.spent_seconds, 0.55)
+
+    def test_timeout_kills_process_group_children(self) -> None:
+        marker = self.dir / "late-marker"
+        command = (
+            f"(sleep 0.8; echo late > {shlex.quote(str(marker))}) & sleep 5"
+        )
+        skill = self.make_skill(command, timeout_seconds=0.3)
+        res = run_verifier(skill, TurnVerifyBudget(5))
+        self.assertEqual(res.status, VerifyStatus.FAIL)
+        self.assertIn("timed out", res.reason)
+        time.sleep(1.0)
+        self.assertFalse(marker.exists(), "background child survived the timeout")
 
     def test_run_turn_verifiers_requires_optin_and_skips(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

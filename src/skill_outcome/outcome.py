@@ -356,6 +356,7 @@ def finalize_turn(
     config: OutcomeConfig | None = None,
     task_summary: str = "",
     budget: TurnVerifyBudget | None = None,
+    cwd: str | None = None,
     now: str | None = None,
 ) -> TurnOutcomeResult:
     """Evaluate a finished turn and record at most one outcome per used skill."""
@@ -369,6 +370,7 @@ def finalize_turn(
             skills,
             unique_skills,
             budget=budget or TurnVerifyBudget(cfg.verify_budget_seconds),
+            cwd=cwd,
         )
     verifier_results = list(verifier_results)
     result.verifier_results = tuple(verifier_results)

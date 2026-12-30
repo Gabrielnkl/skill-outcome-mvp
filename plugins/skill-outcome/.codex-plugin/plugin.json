@@ -1,0 +1,6 @@
+{
+  "name": "skill-outcome",
+  "version": "0.1.0",
+  "description": "End-of-turn outcome telemetry for Codex skills: mechanical verifiers first, optional codex exec judge off by default.",
+  "hooks": "./hooks.json"
+}

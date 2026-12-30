@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import multiprocessing
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,12 @@ from skill_outcome.sidecar import (
     OUTCOME_WINDOW,
     SkillSidecarStore,
 )
+
+
+def _record_uses(path_str: str, count: int) -> None:
+    store = SkillSidecarStore(path_str)
+    for _ in range(count):
+        store.record_use("a")
 
 
 class SidecarTests(unittest.TestCase):
@@ -108,6 +115,22 @@ class SidecarTests(unittest.TestCase):
     def test_rejects_non_bool_outcome(self) -> None:
         with self.assertRaises(TypeError):
             self.store.record_outcome("a", "pass")  # type: ignore[arg-type]
+
+    def test_concurrent_processes_do_not_lose_updates(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method unavailable")
+        ctx = multiprocessing.get_context("fork")
+        workers = [
+            ctx.Process(target=_record_uses, args=(str(self.store.path), 5))
+            for _ in range(4)
+        ]
+        for proc in workers:
+            proc.start()
+        for proc in workers:
+            proc.join(timeout=10)
+            self.assertEqual(proc.exitcode, 0)
+        reloaded = SkillSidecarStore(self.store.path)
+        self.assertEqual(reloaded.get("a").use_count, 20)
 
     def test_corrupt_sidecar_is_tolerated(self) -> None:
         path = Path(self.tmp.name) / "corrupt.json"

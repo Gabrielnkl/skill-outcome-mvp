@@ -7,10 +7,10 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from .codex_adapter import discover_workspace_skills
 from .curator import curated_report
 from .models import Provenance, SkillState
 from .sidecar import SkillSidecarStore
-from .skills import discover_skills
 from .verify import VerifyOptInError, is_verify_optin_eligible, set_verify_optin
 
 
@@ -31,7 +31,7 @@ def _verify_cell(skill, opted_in: bool, prune_builtins: bool) -> str:
 def _cmd_list(args: argparse.Namespace) -> int:
     root = Path(args.root)
     store = _store(root)
-    skills = discover_skills(root / "skills")
+    skills = discover_workspace_skills(root, include_global=True)
     names = sorted(set(skills) | {rec.skill for rec in store.records()})
     if not names:
         print("no skills found")
@@ -60,7 +60,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_verify(args: argparse.Namespace) -> int:
     root = Path(args.root)
     store = _store(root)
-    skills = discover_skills(root / "skills")
+    skills = discover_workspace_skills(root, include_global=True)
     skill = skills.get(args.name)
     if skill is None:
         print(f"error: unknown skill {args.name!r}", file=sys.stderr)

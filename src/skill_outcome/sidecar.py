@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -9,7 +10,12 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from .models import SkillState
 
@@ -73,30 +79,72 @@ class SidecarRecord:
 
 
 class SkillSidecarStore:
-    """JSON-backed sidecar. Thread-safe within one process, atomic on disk."""
+    """JSON-backed sidecar. Thread-safe in-process, file-locked across processes.
+
+    Mutations reload the on-disk snapshot under an exclusive advisory lock
+    (``<sidecar>.lock``), apply the change, and atomically replace the file.
+    Reads take a shared lock and refresh if the file changed on disk, so
+    multiple Codex hook workers and the CLI can share one project sidecar.
+    """
 
     def __init__(self, path: Path | str):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._lock_path = self.path.parent / f"{self.path.name}.lock"
         self._records: dict[str, SidecarRecord] = {}
-        self._load()
+        self._signature: tuple[int, int, int] | None = None
+        with self._lock, self._file_lock(exclusive=False):
+            self._load_locked()
 
     # ------------------------------------------------------------------ io
-    def _load(self) -> None:
-        if not self.path.is_file():
+    def _disk_signature(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    @contextlib.contextmanager
+    def _file_lock(self, *, exclusive: bool) -> Iterator[None]:
+        if fcntl is None:  # pragma: no cover - non-POSIX fallback
+            yield
             return
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self._lock_path, "a+", encoding="utf-8")
+        except OSError:
+            # A read-only/unwritable directory should not make reads fail; the
+            # subsequent I/O error (if any) is handled by the normal paths.
+            yield
             return
-        records = payload.get("records") if isinstance(payload, dict) else None
-        if not isinstance(records, dict):
-            return
-        for name, data in records.items():
-            if isinstance(data, dict):
-                self._records[name] = SidecarRecord.from_dict(name, data)
+        with handle:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(handle.fileno(), mode)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def _save(self) -> None:
+    def _load_locked(self) -> None:
+        records: dict[str, SidecarRecord] = {}
+        if self.path.is_file():
+            try:
+                payload = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = None
+            raw_records = payload.get("records") if isinstance(payload, dict) else None
+            if isinstance(raw_records, dict):
+                for name, data in raw_records.items():
+                    if isinstance(data, dict):
+                        records[name] = SidecarRecord.from_dict(name, data)
+        self._records = records
+        self._signature = self._disk_signature()
+
+    def _sync_locked(self) -> None:
+        if self._disk_signature() != self._signature:
+            self._load_locked()
+
+    def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": SIDECAR_VERSION,
@@ -108,12 +156,13 @@ class SkillSidecarStore:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write("\n")
             os.replace(tmp_name, self.path)
+            self._signature = self._disk_signature()
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
 
     # -------------------------------------------------------------- access
-    def _record(self, skill: str) -> SidecarRecord:
+    def _record_locked(self, skill: str) -> SidecarRecord:
         rec = self._records.get(skill)
         if rec is None:
             rec = SidecarRecord(skill=skill)
@@ -121,20 +170,23 @@ class SkillSidecarStore:
         return rec
 
     def get(self, skill: str) -> SidecarRecord | None:
-        with self._lock:
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
             return self._records.get(skill)
 
     def records(self) -> list[SidecarRecord]:
-        with self._lock:
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
             return [self._records[name] for name in sorted(self._records)]
 
     # ------------------------------------------------------------- usage
     def record_use(self, skill: str, *, now: str | None = None) -> None:
-        with self._lock:
-            rec = self._record(skill)
+        with self._lock, self._file_lock(exclusive=True):
+            self._sync_locked()
+            rec = self._record_locked(skill)
             rec.use_count += 1
             rec.last_used_at = now or _utc_now()
-            self._save()
+            self._save_locked()
 
     def record_outcome(
         self,
@@ -151,23 +203,24 @@ class SkillSidecarStore:
         """
         if outcome is not None and not isinstance(outcome, bool):
             raise TypeError("outcome must be True, False, or None")
-        with self._lock:
-            rec = self._record(skill)
+        with self._lock, self._file_lock(exclusive=True):
+            self._sync_locked()
+            rec = self._record_locked(skill)
             rec.recent_outcomes.append(outcome)
             rec.recent_outcome_reasons.append(reason or "")
             if len(rec.recent_outcomes) > OUTCOME_WINDOW:
                 rec.recent_outcomes = rec.recent_outcomes[-OUTCOME_WINDOW:]
                 rec.recent_outcome_reasons = rec.recent_outcome_reasons[-OUTCOME_WINDOW:]
-            self._recompute_needs_review(rec, now or _utc_now())
-            self._save()
+            self._recompute_needs_review_locked(rec, now or _utc_now())
+            self._save_locked()
             return rec
 
-    def _recompute_needs_review(self, rec: SidecarRecord, now: str) -> None:
+    def _recompute_needs_review_locked(self, rec: SidecarRecord, now: str) -> None:
         if rec.state == SkillState.ARCHIVED:
             rec.needs_review = False
             rec.needs_review_since = None
             return
-        rate = self.failure_rate(rec.skill)
+        rate = self._failure_rate_locked(rec.skill)
         samples = len(rec.recent_outcomes)
         should_flag = (
             samples >= OUTCOME_MIN_SAMPLES
@@ -181,16 +234,21 @@ class SkillSidecarStore:
             rec.needs_review = False
             rec.needs_review_since = None
 
+    def _failure_rate_locked(self, skill: str) -> float | None:
+        rec = self._records.get(skill)
+        if rec is None or not rec.recent_outcomes:
+            return None
+        failures = sum(1 for item in rec.recent_outcomes if item is False)
+        return failures / len(rec.recent_outcomes)
+
     def failure_rate(self, skill: str) -> float | None:
-        with self._lock:
-            rec = self._records.get(skill)
-            if rec is None or not rec.recent_outcomes:
-                return None
-            failures = sum(1 for item in rec.recent_outcomes if item is False)
-            return failures / len(rec.recent_outcomes)
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
+            return self._failure_rate_locked(skill)
 
     def recent_unknown_count(self, skill: str) -> int:
-        with self._lock:
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
             rec = self._records.get(skill)
             if rec is None:
                 return 0
@@ -198,29 +256,33 @@ class SkillSidecarStore:
 
     # ------------------------------------------------------------- state
     def set_state(self, skill: str, state: SkillState) -> SidecarRecord:
-        with self._lock:
-            rec = self._record(skill)
+        with self._lock, self._file_lock(exclusive=True):
+            self._sync_locked()
+            rec = self._record_locked(skill)
             rec.state = state
             if state == SkillState.ARCHIVED:
                 rec.needs_review = False
                 rec.needs_review_since = None
-            self._save()
+            self._save_locked()
             return rec
 
     def set_verify_optin(self, skill: str, enabled: bool) -> SidecarRecord:
-        with self._lock:
-            rec = self._record(skill)
+        with self._lock, self._file_lock(exclusive=True):
+            self._sync_locked()
+            rec = self._record_locked(skill)
             rec.verify_optin = bool(enabled)
-            self._save()
+            self._save_locked()
             return rec
 
     def is_verify_opted_in(self, skill: str) -> bool:
-        with self._lock:
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
             rec = self._records.get(skill)
             return bool(rec and rec.verify_optin)
 
     def needs_review_skills(self) -> list[str]:
-        with self._lock:
+        with self._lock, self._file_lock(exclusive=False):
+            self._sync_locked()
             return sorted(
                 name
                 for name, rec in self._records.items()

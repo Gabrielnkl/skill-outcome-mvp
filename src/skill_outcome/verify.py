@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -80,16 +81,48 @@ def _subprocess_env(skill: Skill) -> dict[str, str]:
     return env
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Kill the verifier and every child it spawned.
+
+    The subprocess is started in its own session/process group, so a shell
+    command that backgrounds children cannot outlive the timeout and mutate the
+    workspace after we have already returned FAIL.
+    """
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run_shell(command: str, *, cwd: str | None, env: dict[str, str], timeout: float):
-    return subprocess.run(
+    proc = subprocess.Popen(
         command,
         shell=True,
         cwd=cwd or None,
         env=env,
-        timeout=timeout,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def _parse_strict_verdict(stdout: str) -> tuple[bool, str] | None:
@@ -133,26 +166,28 @@ def run_verifier(
         probe_timeout = min(config.timeout_seconds, budget.remaining)
         if probe_timeout <= 0:
             return VerifyResult(skill.name, VerifyStatus.SKIP, "turn verify budget exhausted")
+        phase_started = time.monotonic()
         try:
             probe = _run_shell(
                 config.applicability_check, cwd=work_dir, env=env, timeout=probe_timeout
             )
         except subprocess.TimeoutExpired:
-            elapsed = time.monotonic() - started
-            budget.consume(elapsed)
+            budget.consume(time.monotonic() - phase_started)
             return VerifyResult(
                 skill.name,
                 VerifyStatus.SKIP,
                 f"applicability check timed out after {probe_timeout:.2f}s",
-                int(elapsed * 1000),
+                int((time.monotonic() - started) * 1000),
             )
         except OSError as exc:
-            elapsed = time.monotonic() - started
-            budget.consume(elapsed)
+            budget.consume(time.monotonic() - phase_started)
             return VerifyResult(
-                skill.name, VerifyStatus.SKIP, f"applicability check failed to start: {exc}", int(elapsed * 1000)
+                skill.name,
+                VerifyStatus.SKIP,
+                f"applicability check failed to start: {exc}",
+                int((time.monotonic() - started) * 1000),
             )
-        budget.consume(time.monotonic() - started)
+        budget.consume(time.monotonic() - phase_started)
         if probe.returncode != 0:
             detail = (probe.stderr or probe.stdout or "").strip()
             reason = f"applicability check exited {probe.returncode}"
@@ -164,28 +199,35 @@ def run_verifier(
 
     remaining = budget.remaining
     if remaining <= 0:
-        elapsed = time.monotonic() - started
         return VerifyResult(
-            skill.name, VerifyStatus.SKIP, "turn verify budget exhausted", int(elapsed * 1000)
+            skill.name,
+            VerifyStatus.SKIP,
+            "turn verify budget exhausted",
+            int((time.monotonic() - started) * 1000),
         )
     timeout = min(config.timeout_seconds, remaining)
+    phase_started = time.monotonic()
     try:
         proc = _run_shell(config.run, cwd=work_dir, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - started
-        budget.consume(elapsed)
+        budget.consume(time.monotonic() - phase_started)
         return VerifyResult(
-            skill.name, VerifyStatus.FAIL, f"verifier timed out after {timeout:.2f}s", int(elapsed * 1000)
+            skill.name,
+            VerifyStatus.FAIL,
+            f"verifier timed out after {timeout:.2f}s",
+            int((time.monotonic() - started) * 1000),
         )
     except OSError as exc:
-        elapsed = time.monotonic() - started
-        budget.consume(elapsed)
+        budget.consume(time.monotonic() - phase_started)
         return VerifyResult(
-            skill.name, VerifyStatus.FAIL, f"verifier failed to start: {exc}", int(elapsed * 1000)
+            skill.name,
+            VerifyStatus.FAIL,
+            f"verifier failed to start: {exc}",
+            int((time.monotonic() - started) * 1000),
         )
 
+    budget.consume(time.monotonic() - phase_started)
     elapsed = time.monotonic() - started
-    budget.consume(elapsed)
     parsed = _parse_strict_verdict(proc.stdout)
     if parsed is None:
         detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
@@ -214,6 +256,7 @@ def run_turn_verifiers(
     used_skills: tuple[str, ...] | list[str],
     *,
     budget: TurnVerifyBudget | None = None,
+    cwd: str | None = None,
 ) -> tuple[list[VerifyResult], TurnVerifyBudget]:
     """Run opted-in verifiers for the skills this turn actually touched."""
     active_budget = budget or TurnVerifyBudget()
@@ -229,5 +272,5 @@ def run_turn_verifiers(
         if skill.verify is None:
             results.append(VerifyResult(name, VerifyStatus.SKIP, "no verifier declared"))
             continue
-        results.append(run_verifier(skill, active_budget))
+        results.append(run_verifier(skill, active_budget, cwd=cwd))
     return results, active_budget

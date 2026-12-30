@@ -1,0 +1,20 @@
+{
+  "name": "skill-outcome",
+  "interface": {
+    "displayName": "Skill Outcome"
+  },
+  "plugins": [
+    {
+      "name": "skill-outcome",
+      "source": {
+        "source": "local",
+        "path": "./plugins/skill-outcome"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

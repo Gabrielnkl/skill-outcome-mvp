@@ -16,7 +16,95 @@ This repo is a clean-room, self-contained Python implementation of the PR's core
 | **Trust boundary** | `skill_outcome/verify.py` | Declaring a verifier is not consent. Enabling is gated by `is_verify_optin_eligible()` (agent-created/curator-managed always; bundled only with `prune_builtins`; hub/external/protected/unmanaged never). Disabling is always allowed. |
 | **Outcome judge + citation gate** | `skill_outcome/outcome.py` | Balanced JSON extraction, numbered per-turn evidence catalog (verifier verdicts, tool errors, failed file mutations), mechanical validation of every blame citation, down-only attribution, eval failure never breaks the turn. |
 | **Curator reporting** | `skill_outcome/curator.py` | `needs_review` list, priority candidates (needs_review first, then failure rate), `no_signal=` and `recent_unknown=` diagnostics. |
-| **CLI** | `skill_outcome/cli.py` | `list` (with Verify column), `verify <name> [--disable]`, `curator status`, `record`. |
+| **Codex adapter** | `skill_outcome/codex_adapter.py` | Extracts per-turn skills (`<skill>` blocks + successful `SKILL.md` reads), tool/MCP errors, failed mutations (including code-mode `apply_patch`), prompt and final answer from Codex rollout JSONL. |
+| **Codex plugin** | `plugins/skill-outcome/` | `Stop` + `Interrupt` hooks. `Stop` spools the payload and exits immediately; a detached worker runs verifiers/judge and writes `<cwd>/.skill-outcome/sidecar.json`. `Interrupt` discards the pending spool (interrupted turns are skipped). |
+| **CLI** | `skill_outcome/cli.py` | `list` (with Verify column), `verify <name> [--disable]`, `curator status`, `record`. Discovers `skills/`, `.codex/skills/`, `.agents/skills/`, global roots, and plugin cache skills. |
+
+## Codex plugin
+
+The repo root is also a local Codex marketplace (`.agents/plugins/marketplace.json`)
+and `plugins/skill-outcome/` is the plugin (manifest, `hooks.json`, hook entrypoint,
+and a vendored copy of `skill_outcome` for Codex's plugin cache).
+
+```bash
+cd /path/to/skill-outcome-mvp
+codex plugin marketplace add "$PWD"
+codex plugin add skill-outcome@skill-outcome
+```
+
+Codex requires hook trust once. In the TUI open `/hooks` and approve the plugin's
+hooks. Non-interactive smoke tests can pass `--dangerously-bypass-hook-trust` to
+`codex exec`; without approval or bypass, hooks silently do not fire. To confirm
+the plugin is active, run one turn and check that `.skill-outcome/sidecar.json` in
+the workspace gained a `use_count` (or run `skill-outcome --root <workspace> list`).
+
+### What the plugin does
+
+- **`Stop` hook:** writes the payload to `${PLUGIN_DATA}/pending/`, spawns a
+  detached worker, and returns 0 immediately so the turn never waits on
+  verifiers or a judge.
+- **Worker:** claims the turn idempotently under `${PLUGIN_DATA}/processed/`,
+  parses the transcript via `codex_adapter.extract_turn()`, records use for each
+  used skill, then calls `finalize_turn()` with tool errors and failed
+  mutations. Mechanical verifiers run first; the optional judge is **off by
+  default**.
+- **Verifier working directory:** in the Codex hook, verifiers and applicability
+  checks run with the **workspace cwd** and with `SKILL_DIR` pointing at the
+  skill directory, so a skill shipped outside the workspace can use
+  `run: python3 "$SKILL_DIR/verify.py"`. Verifier opt-in still comes from the
+  project sidecar (`skill-outcome verify <name>`).
+- **`Interrupt` hook:** removes any pending spool for the turn. Interrupted turns
+  do not fire `Stop` and are intentionally not recorded (no outcome sample).
+- **Recursion guard:** judge subprocesses run with `SKILL_OUTCOME_INTERNAL=1`;
+  hooks invoked inside those sessions exit immediately without spooling.
+
+### Project configuration
+
+Optional `.skill-outcome/config.json` in the workspace (missing/corrupt means
+defaults):
+
+```json
+{
+  "confidence_threshold": 0.7,
+  "run": "auto",
+  "verify_budget_seconds": 60,
+  "judge": {
+    "enabled": false,
+    "command": [
+      "codex", "exec", "--skip-git-repo-check", "--ephemeral",
+      "--sandbox", "read-only", "--color", "never", "-"
+    ],
+    "timeout_seconds": 120
+  }
+}
+```
+
+`judge.enabled` defaults to `false`; setting `SKILL_OUTCOME_JUDGE=1` in the hook
+environment enables it without editing the file. The judge command receives the
+judge prompt on stdin and must print the judge JSON on stdout. It runs in a clean
+temporary directory with `SKILL_OUTCOME_INTERNAL=1` set; the default command uses
+`codex exec` in read-only sandbox mode.
+
+Plugin runtime files live under `${PLUGIN_DATA}` (normally
+`~/.codex/plugins/data/skill-outcome-skill-outcome/`): `pending/`, `processed/`,
+`turns.jsonl`, `errors.jsonl`, and temporary judge runs. The project owns
+`<cwd>/.skill-outcome/sidecar.json`, which is file-locked and atomically replaced
+so concurrent hook workers and the CLI can share it.
+
+### Editing the plugin bundle
+
+Codex materializes plugins into its cache, so `plugins/skill-outcome/skill_outcome/`
+is a copy of `src/skill_outcome/`. After changing the core package, run:
+
+```bash
+python3 scripts/sync_plugin.py
+```
+
+The test suite fails if the copy is stale.
+
+Raw hook/transcript probe findings are in
+[`docs/codex-hook-findings.md`](docs/codex-hook-findings.md); sanitized fixtures
+live in `tests/fixtures/codex/`.
 
 ## Attribution rules
 
@@ -138,9 +226,15 @@ src/skill_outcome/
   curator.py       needs_review report + priority candidates
   skills.py        SKILL.md discovery
   frontmatter.py   dependency-free YAML-subset frontmatter parser
+  codex_adapter.py Codex transcript JSONL -> turn evidence
+  codex_hook.py    Codex Stop hook + detached worker + optional codex judge
   cli.py           CLI surface
+plugins/skill-outcome/  Codex plugin (manifest, hooks, vendored package)
+.agents/plugins/marketplace.json  local Codex marketplace descriptor
+scripts/sync_plugin.py  sync src/skill_outcome into the plugin bundle
+docs/              probe findings
 examples/          sample skills + end-to-end demo
-tests/             65 stdlib unittest tests
+tests/             95 stdlib unittest tests (+ sanitized Codex fixtures)
 ```
 
 ## MVP scope vs. the original PR
