@@ -17,7 +17,12 @@ from .trust import (
     set_trusted_skill,
     trust_file_path,
 )
-from .verify import VerifyOptInError, is_verify_optin_eligible, set_verify_optin
+from .verify import (
+    VerifyOptInError,
+    is_verify_optin_eligible,
+    set_verify_optin,
+    verify_optin_identity,
+)
 
 
 def _store(root: Path) -> SkillSidecarStore:
@@ -48,7 +53,12 @@ def _cmd_list(args: argparse.Namespace) -> int:
         skill = skills.get(name)
         state = rec.state.value if rec else SkillState.ACTIVE.value
         uses = str(rec.use_count) if rec else "0"
-        opted = bool(rec and rec.verify_optin)
+        opted = bool(
+            skill
+            and store.is_verify_opted_in(
+                skill.name, identity=verify_optin_identity(skill)
+            )
+        )
         if skill is not None:
             verify_cell = _verify_cell(skill, opted, args.prune_builtins)
         else:

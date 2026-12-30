@@ -256,7 +256,7 @@ class VerifierTests(unittest.TestCase):
             self.assertIn("unknown skill", results[1].reason)
             self.assertEqual(budget.spent_seconds, 0)
 
-            store.set_verify_optin("a", True)
+            store.set_verify_optin("a", True, identity=str(Path(skill.path).resolve()))
             results, _ = run_turn_verifiers(store, {"a": skill}, ["a"])
             self.assertEqual(results[0].status, VerifyStatus.PASS)
 

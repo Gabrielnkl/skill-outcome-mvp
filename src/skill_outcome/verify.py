@@ -56,7 +56,16 @@ def set_verify_optin(
         raise VerifyOptInError(
             f"skill {skill.name!r} ({skill.provenance.value}) is not eligible for verifier opt-in"
         )
-    store.set_verify_optin(skill.name, enabled)
+    store.set_verify_optin(
+        skill.name,
+        enabled,
+        identity=verify_optin_identity(skill) if enabled else None,
+    )
+
+
+def verify_optin_identity(skill: Skill) -> str:
+    """Return the canonical path identity bound to explicit verifier consent."""
+    return str(Path(skill.path).expanduser().resolve()) if skill.path else ""
 
 
 @dataclass
@@ -449,8 +458,18 @@ def run_turn_verifiers(
         if skill is None:
             results.append(VerifyResult(name, VerifyStatus.SKIP, "unknown skill"))
             continue
-        if not store.is_verify_opted_in(name):
-            results.append(VerifyResult(name, VerifyStatus.SKIP, "verifier not opted in"))
+        prune_builtins = skill.provenance == Provenance.BUNDLED
+        if not is_verify_optin_eligible(skill, prune_builtins=prune_builtins):
+            results.append(
+                VerifyResult(name, VerifyStatus.SKIP, "skill provenance is not eligible")
+            )
+            continue
+        if not store.is_verify_opted_in(
+            name, identity=verify_optin_identity(skill)
+        ):
+            results.append(
+                VerifyResult(name, VerifyStatus.SKIP, "verifier not opted in for this skill path")
+            )
             continue
         if skill.verify is None:
             results.append(VerifyResult(name, VerifyStatus.SKIP, "no verifier declared"))
